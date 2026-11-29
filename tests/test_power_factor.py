@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from custom_components.octopus_energy_it.sensor import (
     OctopusPowerFactorEstimateSensor,
     _build_sensors_for_account,
+    _reading_intervals_from_coordinator,
+    compute_retroactive_pf,
 )
 
 ACCOUNT_NUMBER = "A-TEST1234"
@@ -429,6 +431,7 @@ class TestAttributesAndAvailability:
             "utility_reading_end",
             "accumulated_apparent_energy_wh",
             "last_apparent_power_w",
+            "retroactive_pf_computed",
         }
         assert set(attrs.keys()) == expected_keys
 
@@ -481,3 +484,271 @@ class TestAttributesAndAvailability:
         sensor._accumulated_wh = 12500.0
         sensor._handle_coordinator_update()
         assert sensor.native_value == pytest.approx(0.8, abs=0.001)
+
+
+# ---------------------------------------------------------------------------
+# Retroactive PF — pure function tests
+# ---------------------------------------------------------------------------
+
+
+class TestRetroactivePF:
+    """Tests for the pure retroactive PF functions."""
+
+    def test_reading_intervals_normal(self):
+        """Consecutive readings produce correct intervals."""
+        readings = [
+            {"readAt": "2024-01-01T00:00:00Z", "value": 100.0},
+            {"readAt": "2024-01-02T00:00:00Z", "value": 110.0},
+            {"readAt": "2024-01-03T00:00:00Z", "value": 125.0},
+        ]
+        intervals = _reading_intervals_from_coordinator(readings)
+        assert len(intervals) == 2
+        assert intervals[0][2] == pytest.approx(10.0)
+        assert intervals[1][2] == pytest.approx(15.0)
+
+    def test_reading_intervals_negative_delta_skipped(self):
+        """A negative delta (register rollback) is skipped."""
+        readings = [
+            {"readAt": "2024-01-01T00:00:00Z", "value": 100.0},
+            {"readAt": "2024-01-02T00:00:00Z", "value": 90.0},  # negative
+            {"readAt": "2024-01-03T00:00:00Z", "value": 105.0},
+        ]
+        intervals = _reading_intervals_from_coordinator(readings)
+        # First pair skipped (negative), second pair: 105-90 = 15
+        assert len(intervals) == 1
+        assert intervals[0][2] == pytest.approx(15.0)
+
+    def test_reading_intervals_missing_fields(self):
+        """Entries with missing readAt or value are skipped."""
+        readings = [
+            {"readAt": "2024-01-01T00:00:00Z", "value": 100.0},
+            {"readAt": None, "value": 110.0},
+            {"readAt": "2024-01-03T00:00:00Z", "value": 125.0},
+        ]
+        intervals = _reading_intervals_from_coordinator(readings)
+        # The None entry breaks the chain, so no consecutive pairs
+        assert len(intervals) == 0
+
+    def test_reading_intervals_empty(self):
+        """Empty input produces empty output."""
+        assert _reading_intervals_from_coordinator([]) == []
+
+    def test_compute_retroactive_pf_basic(self):
+        """Basic PF calculation from power states and reading intervals."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+
+        # Constant 1000W sampled every 30 min for 2 hours -> 2000 Wh = 2 kVAh
+        power_states = [(t0 + timedelta(minutes=i * 30), 1000.0) for i in range(5)]
+        t_end = t0 + timedelta(hours=2)
+        # Utility says 1.6 kWh real energy -> PF = 1.6 / 2.0 = 0.8
+        intervals = [(t0, t_end, 1.6)]
+
+        results = compute_retroactive_pf(power_states, intervals)
+        assert len(results) == 1
+        assert results[0] == pytest.approx(0.8, abs=0.001)
+
+    def test_compute_retroactive_pf_no_states(self):
+        """No power states in window produces no results."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=24)
+        intervals = [(t0, t1, 10.0)]
+        results = compute_retroactive_pf([], intervals)
+        assert results == []
+
+    def test_compute_retroactive_pf_zero_utility(self):
+        """Zero utility kwh is skipped."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=1)
+        power_states = [(t0, 1000.0), (t1, 1000.0)]
+        intervals = [(t0, t1, 0.0)]
+        results = compute_retroactive_pf(power_states, intervals)
+        assert results == []
+
+    def test_compute_retroactive_pf_clamped_to_1(self):
+        """PF > 1.0 is clamped to 1.0."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=1)
+        # 500W for 1h -> 0.5 kVAh apparent, but utility says 1 kWh -> PF=2 -> clamped
+        power_states = [(t0, 500.0), (t1, 500.0)]
+        intervals = [(t0, t1, 1.0)]
+        results = compute_retroactive_pf(power_states, intervals)
+        assert len(results) == 1
+        assert results[0] == pytest.approx(1.0)
+
+    def test_compute_retroactive_pf_gap_rejection(self):
+        """Gaps > 1 hour in power states are rejected (no accumulation)."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=3)  # 3-hour gap
+        t2 = t0 + timedelta(hours=24)
+        power_states = [(t0, 1000.0), (t1, 1000.0)]
+        intervals = [(t0, t2, 10.0)]
+        results = compute_retroactive_pf(power_states, intervals)
+        # Gap is 3h > 1h, so no accumulation happens -> no PF
+        assert results == []
+
+
+# ---------------------------------------------------------------------------
+# Retroactive PF — async integration tests
+# ---------------------------------------------------------------------------
+
+
+def _make_state_obj(state_value: str, last_changed: datetime) -> MagicMock:
+    """Return a mock State object as returned by the recorder."""
+    obj = MagicMock()
+    obj.state = state_value
+    obj.last_changed = last_changed
+    return obj
+
+
+class TestRetroactivePFIntegration:
+    """Test the async retroactive PF flow with mocked recorder."""
+
+    @pytest.mark.asyncio
+    async def test_seeds_initial_pf_from_history(self):
+        """Retroactive computation seeds PF when no live value exists."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+        t_end = t0 + timedelta(hours=2)
+
+        account_data = {
+            "electricity_pod": "IT001E00000000001",
+            "electricity_last_reading": {
+                "value": 10.0,
+                "start": "2024-01-01T00:00:00Z",
+                "end": "2024-01-02T00:00:00Z",
+            },
+            "electricity_readings": [
+                {"readAt": "2024-01-01T00:00:00Z", "value": 100.0},
+                {"readAt": "2024-01-01T02:00:00Z", "value": 101.6},
+            ],
+        }
+        sensor, _coordinator = _make_sensor(account_data)
+        wrote_state = []
+        sensor.async_write_ha_state = lambda: wrote_state.append(True)
+
+        # Constant 1000W sampled every 30 min for 2 hours -> 2 kVAh apparent
+        # Utility delta = 1.6 kWh -> PF = 1.6 / 2.0 = 0.8
+        mock_states = [
+            _make_state_obj("1000", t0 + timedelta(minutes=i * 30)) for i in range(5)
+        ]
+
+        mock_instance = MagicMock()
+        mock_instance.async_add_executor_job = AsyncMock(
+            side_effect=lambda fn, *args, **kw: fn(*args, **kw)
+        )
+
+        with (
+            patch(
+                "custom_components.octopus_energy_it.sensor.get_instance",
+                return_value=mock_instance,
+            ),
+            patch(
+                "custom_components.octopus_energy_it.sensor.state_changes_during_period",
+                return_value={"sensor.house_power": mock_states},
+            ),
+            patch(
+                "custom_components.octopus_energy_it.sensor.utcnow",
+                return_value=t_end,
+            ),
+        ):
+            await sensor._async_do_retroactive_pf()
+
+        assert sensor._power_factor is not None
+        # PF = 1.6 / 2.0 = 0.8
+        assert sensor._power_factor == pytest.approx(0.8, abs=0.01)
+        assert sensor._retroactive_computed is True
+        assert len(wrote_state) == 1
+
+    @pytest.mark.asyncio
+    async def test_graceful_when_no_history(self):
+        """No crash when recorder returns empty history."""
+        account_data = {
+            "electricity_pod": "IT001E00000000001",
+            "electricity_last_reading": {
+                "value": 10.0,
+                "start": "2024-01-01T00:00:00Z",
+                "end": "2024-01-02T00:00:00Z",
+            },
+            "electricity_readings": [
+                {"readAt": "2024-01-01T00:00:00Z", "value": 100.0},
+                {"readAt": "2024-01-02T00:00:00Z", "value": 110.0},
+            ],
+        }
+        sensor, _ = _make_sensor(account_data)
+        t2 = datetime(2024, 1, 2, 0, 0, 0, tzinfo=UTC)
+
+        mock_instance = MagicMock()
+        mock_instance.async_add_executor_job = AsyncMock(
+            side_effect=lambda fn, *args, **kw: fn(*args, **kw)
+        )
+
+        with (
+            patch(
+                "custom_components.octopus_energy_it.sensor.get_instance",
+                return_value=mock_instance,
+            ),
+            patch(
+                "custom_components.octopus_energy_it.sensor.state_changes_during_period",
+                return_value={},
+            ),
+            patch(
+                "custom_components.octopus_energy_it.sensor.utcnow",
+                return_value=t2,
+            ),
+        ):
+            await sensor._async_do_retroactive_pf()
+
+        assert sensor._power_factor is None
+        assert sensor._retroactive_computed is False
+
+    @pytest.mark.asyncio
+    async def test_does_not_overwrite_live_pf(self):
+        """Retroactive PF does not overwrite a live value that arrived first."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=24)
+
+        account_data = {
+            "electricity_pod": "IT001E00000000001",
+            "electricity_last_reading": {
+                "value": 10.0,
+                "start": "2024-01-01T00:00:00Z",
+                "end": "2024-01-02T00:00:00Z",
+            },
+            "electricity_readings": [
+                {"readAt": "2024-01-01T00:00:00Z", "value": 100.0},
+                {"readAt": "2024-01-02T00:00:00Z", "value": 110.0},
+            ],
+        }
+        sensor, _ = _make_sensor(account_data)
+
+        # Simulate live PF arriving first
+        sensor._power_factor = 0.85
+
+        mock_states = [
+            _make_state_obj("1000", t0),
+            _make_state_obj("1000", t0 + timedelta(minutes=30)),
+            _make_state_obj("1000", t1),
+        ]
+        mock_instance = MagicMock()
+        mock_instance.async_add_executor_job = AsyncMock(
+            side_effect=lambda fn, *args, **kw: fn(*args, **kw)
+        )
+
+        with (
+            patch(
+                "custom_components.octopus_energy_it.sensor.get_instance",
+                return_value=mock_instance,
+            ),
+            patch(
+                "custom_components.octopus_energy_it.sensor.state_changes_during_period",
+                return_value={"sensor.house_power": mock_states},
+            ),
+            patch(
+                "custom_components.octopus_energy_it.sensor.utcnow",
+                return_value=t1,
+            ),
+        ):
+            await sensor._async_do_retroactive_pf()
+
+        # Live PF should be preserved
+        assert sensor._power_factor == 0.85
+        assert sensor._retroactive_computed is False

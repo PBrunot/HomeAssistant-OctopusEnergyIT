@@ -1,11 +1,13 @@
 """Sensor platform of the Octopus Energy Italy integration."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import logging
 import re
 from typing import Any
 
+from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.history import state_changes_during_period
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -2103,6 +2105,86 @@ _PF_MAX_GAP_HOURS = 1.0
 # Changes larger than this are discarded as unreliable.
 _PF_STABILITY_THRESHOLD = 0.20
 
+_PF_RETROACTIVE_DAYS = 7
+
+
+def _reading_intervals_from_coordinator(
+    readings: list[dict[str, Any]],
+) -> list[tuple[datetime, datetime, float]]:
+    """Convert coordinator ``electricity_readings`` into (start, end, delta_kwh) tuples.
+
+    *readings* is a list of ``{readAt, value, ...}`` cumulative register dicts
+    (oldest first).  Each consecutive pair yields one interval whose delta is
+    the difference of the two ``value`` fields.  Negative deltas and entries
+    with missing/unparseable fields are skipped.
+    """
+    intervals: list[tuple[datetime, datetime, float]] = []
+    prev_dt: datetime | None = None
+    prev_val: float | None = None
+    for entry in readings:
+        raw_ts = entry.get("readAt")
+        raw_val = entry.get("value")
+        if raw_ts is None or raw_val is None:
+            prev_dt = None
+            prev_val = None
+            continue
+        dt = as_utc(_parse_dt(raw_ts)) if isinstance(raw_ts, str) else None
+        if dt is None:
+            prev_dt = None
+            prev_val = None
+            continue
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            prev_dt = None
+            prev_val = None
+            continue
+        if prev_dt is not None and prev_val is not None:
+            delta = val - prev_val
+            if delta >= 0:
+                intervals.append((prev_dt, dt, delta))
+        prev_dt = dt
+        prev_val = val
+    return intervals
+
+
+def compute_retroactive_pf(
+    power_states: list[tuple[datetime, float]],
+    reading_intervals: list[tuple[datetime, datetime, float]],
+) -> list[float]:
+    """Compute PF for each reading interval using historical power states.
+
+    *power_states* is a list of ``(datetime, watts)`` tuples sorted by time.
+    *reading_intervals* comes from :func:`_reading_intervals_from_coordinator`.
+
+    For each interval the function filters power states within the window,
+    applies the same trapezoidal integration with 1-hour gap rejection used
+    by the live sensor, then computes ``PF = utility_kwh / apparent_kvah``
+    clamped to [0, 1].  Returns a list of valid PF values (one per interval
+    that had enough data).
+    """
+    results: list[float] = []
+    for start, end, utility_kwh in reading_intervals:
+        if utility_kwh <= 0:
+            continue
+        # Filter power states in [start, end]
+        window = [(t, w) for t, w in power_states if start <= t <= end]
+        if len(window) < 2:
+            continue
+        accumulated_wh = 0.0
+        for i in range(1, len(window)):
+            t_prev, w_prev = window[i - 1]
+            t_curr, w_curr = window[i]
+            delta_hours = (t_curr - t_prev).total_seconds() / 3600.0
+            if 0 < delta_hours <= _PF_MAX_GAP_HOURS:
+                accumulated_wh += (w_prev + w_curr) / 2.0 * delta_hours
+        if accumulated_wh <= 0:
+            continue
+        pf = utility_kwh / (accumulated_wh / 1000.0)
+        pf = max(0.0, min(1.0, pf))
+        results.append(round(pf, 4))
+    return results
+
 
 class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
     """Estimate the household power factor from utility and apparent-power readings."""
@@ -2137,6 +2219,9 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
         # Accepted PF value
         self._power_factor: float | None = None
 
+        # Retroactive computation flag
+        self._retroactive_computed: bool = False
+
         # Unsubscribe handle for state tracking
         self._unsub_state: callable | None = None
 
@@ -2146,6 +2231,7 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
         self._unsub_state = async_track_state_change_event(
             self._hass, [self._house_sensor_id], self._async_house_sensor_changed
         )
+        self._hass.async_create_task(self._async_retroactive_pf(), eager_start=False)
 
     async def async_will_remove_from_hass(self) -> None:
         """Unsubscribe from state tracking when removed."""
@@ -2242,6 +2328,75 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
         self._accumulated_wh = 0.0
         self.async_write_ha_state()
 
+    async def _async_retroactive_pf(self) -> None:
+        """Compute PF from historical data (exception-safe wrapper)."""
+        try:
+            await self._async_do_retroactive_pf()
+        except Exception:
+            _LOGGER.debug(
+                "Retroactive PF computation failed for %s",
+                self._account_number,
+                exc_info=True,
+            )
+
+    async def _async_do_retroactive_pf(self) -> None:
+        """Read recorder history and compute PF from past reading intervals."""
+        account_data = _get_account_data(self.coordinator, self._account_number)
+        if not account_data:
+            return
+
+        readings = account_data.get("electricity_readings") or []
+        intervals = _reading_intervals_from_coordinator(readings)
+        if not intervals:
+            return
+
+        # Determine lookback start
+        earliest = intervals[0][0]
+        lookback_limit = utcnow() - timedelta(days=_PF_RETROACTIVE_DAYS)
+        start_time = max(earliest, lookback_limit)
+
+        # Query recorder for house sensor states
+        history = await get_instance(self._hass).async_add_executor_job(
+            state_changes_during_period,
+            self._hass,
+            start_time,
+            None,
+            self._house_sensor_id,
+        )
+
+        state_list = history.get(self._house_sensor_id, [])
+        power_states: list[tuple[datetime, float]] = []
+        for state_obj in state_list:
+            raw = state_obj.state
+            if raw in (None, "unknown", "unavailable"):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if val < 0:
+                continue
+            ts = state_obj.last_changed
+            if ts is not None:
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=UTC)
+                power_states.append((ts, val))
+
+        if not power_states:
+            return
+
+        power_states.sort(key=lambda x: x[0])
+
+        pf_values = compute_retroactive_pf(power_states, intervals)
+        if not pf_values:
+            return
+
+        # Only seed if no live value has arrived yet
+        if self._power_factor is None:
+            self._power_factor = pf_values[-1]
+            self._retroactive_computed = True
+            self.async_write_ha_state()
+
     @property
     def native_value(self) -> float | None:
         return self._power_factor
@@ -2265,4 +2420,5 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
             "utility_reading_end": reading.get("end"),
             "accumulated_apparent_energy_wh": round(self._accumulated_wh, 2),
             "last_apparent_power_w": self._last_power_w,
+            "retroactive_pf_computed": self._retroactive_computed,
         }

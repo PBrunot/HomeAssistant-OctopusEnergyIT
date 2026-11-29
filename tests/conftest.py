@@ -451,7 +451,11 @@ def _install_stubs() -> None:
 
     _rec = _stub("homeassistant.components.recorder")
     if not hasattr(_rec, "get_instance"):
-        _rec.get_instance = MagicMock()
+        _rec_instance = MagicMock()
+        _rec_instance.async_add_executor_job = AsyncMock(
+            side_effect=lambda fn, *args, **kw: fn(*args, **kw)
+        )
+        _rec.get_instance = MagicMock(return_value=_rec_instance)
         _rec_models = _stub("homeassistant.components.recorder.models")
         _rec_models.StatisticData = dict
         _rec_models.StatisticMetaData = dict
@@ -460,6 +464,8 @@ def _install_stubs() -> None:
         _rec_stats.async_add_external_statistics = MagicMock()
         _rec_stats.get_last_statistics = MagicMock(return_value={})
         _rec_stats.statistics_during_period = MagicMock(return_value={})
+        _rec_history = _stub("homeassistant.components.recorder.history")
+        _rec_history.state_changes_during_period = MagicMock(return_value={})
 
     _sensor = _stub("homeassistant.components.sensor")
     if not hasattr(_sensor, "SensorEntity"):
