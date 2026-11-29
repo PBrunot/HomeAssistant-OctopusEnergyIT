@@ -4,6 +4,7 @@ DOMAIN = "octopus_energy_it"
 
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"  # nosec B105 — config key name, not a hardcoded credential
+CONF_HOUSE_POWER_SENSOR = "house_power_sensor"
 
 # Fast polling cycle (devices and planned dispatches); the account, tariffs
 # and readings are refreshed less often, see octopus_energy_it.py.

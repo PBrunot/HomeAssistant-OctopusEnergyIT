@@ -220,6 +220,7 @@ def _install_stubs() -> None:
     if not hasattr(_core, "HomeAssistant"):
         _core.HomeAssistant = type("HomeAssistant", (), {})
         _core.ServiceCall = type("ServiceCall", (), {})
+        _core.Event = type("Event", (), {"data": {}})
         _core.callback = lambda f: f
 
     _exc = _stub("homeassistant.exceptions")
@@ -264,6 +265,24 @@ def _install_stubs() -> None:
             LOADED="loaded", NOT_LOADED="not_loaded", SETUP_RETRY="setup_retry"
         )
         _install_config_flow_stub(_ce)
+
+        class _OptionsFlow:
+            """Minimal stub for OptionsFlow."""
+
+            def __init__(self):
+                self.config_entry = None
+
+            def async_create_entry(self, *, title, data):
+                return {"type": "create_entry", "title": title, "data": data}
+
+            def async_show_form(self, *, step_id, data_schema=None, errors=None):
+                return {
+                    "type": "form",
+                    "step_id": step_id,
+                    "errors": errors or {},
+                }
+
+        _ce.OptionsFlow = _OptionsFlow
 
     _cv = _stub("homeassistant.helpers.config_validation")
     if not hasattr(_cv, "string"):
@@ -397,6 +416,15 @@ def _install_stubs() -> None:
         _ir.IssueSeverity = types.SimpleNamespace(
             CRITICAL="critical", ERROR="error", WARNING="warning"
         )
+
+    _selector = _stub("homeassistant.helpers.selector")
+    if not hasattr(_selector, "EntitySelector"):
+        _selector.EntitySelector = lambda *a, **kw: str
+        _selector.EntitySelectorConfig = lambda **kw: kw
+
+    _event = _stub("homeassistant.helpers.event")
+    if not hasattr(_event, "async_track_state_change_event"):
+        _event.async_track_state_change_event = MagicMock(return_value=MagicMock())
 
     _ep = _stub("homeassistant.helpers.entity_platform")
     if not hasattr(_ep, "AddEntitiesCallback"):

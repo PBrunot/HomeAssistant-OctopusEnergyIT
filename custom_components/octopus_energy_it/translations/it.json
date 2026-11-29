@@ -39,6 +39,17 @@
       }
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opzioni Octopus Energy Italy",
+        "description": "Facoltativo: seleziona un sensore che riporta la potenza apparente istantanea (W) della casa per abilitare la stima del fattore di potenza.",
+        "data": {
+          "house_power_sensor": "Sensore potenza apparente casa"
+        }
+      }
+    }
+  },
   "device": {
     "public_tariffs": {
       "name": "Tariffe pubbliche Octopus Energy"
@@ -277,6 +288,9 @@
           "up_to_date": "Aggiornato",
           "retrying": "Nuovo tentativo"
         }
+      },
+      "power_factor_estimate": {
+        "name": "Stima fattore di potenza"
       }
     },
     "binary_sensor": {

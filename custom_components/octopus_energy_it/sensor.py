@@ -13,10 +13,12 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, UnitOfTime
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util.dt import as_utc, parse_datetime as _parse_dt, utcnow
 
+from .const import CONF_HOUSE_POWER_SENSOR
 from .data_processor import device_battery_size_kwh, device_model
 from .entity import OctopusCoordinatorEntity, OctopusPublicProductsEntity, boost_flags
 from .history import HISTORY_STATES
@@ -183,6 +185,8 @@ def _build_sensors_for_account(  # noqa: C901 - flat list of optional sensors
     include_public_products: bool = False,
     public_device_id: str | None = None,
     public_products_coordinator=None,
+    hass: HomeAssistant | None = None,
+    house_power_sensor_entity_id: str | None = None,
 ):
     """Create sensor instances for the provided account data."""
     sensors = []
@@ -253,6 +257,16 @@ def _build_sensors_for_account(  # noqa: C901 - flat list of optional sensors
         if account_data.get("electricity_property_id"):
             sensors.append(
                 OctopusHistorySyncSensor(account_number, coordinator, "electricity")
+            )
+
+        if hass is not None and house_power_sensor_entity_id:
+            sensors.append(
+                OctopusPowerFactorEstimateSensor(
+                    account_number,
+                    coordinator,
+                    hass=hass,
+                    house_power_sensor_entity_id=house_power_sensor_entity_id,
+                )
             )
 
     if account_data.get("gas_pdr"):
@@ -398,6 +412,7 @@ async def async_setup_entry(
 
     # Create sensors for each account
     owns_public_products = runtime.owns_public_products
+    house_power_sensor = entry.options.get(CONF_HOUSE_POWER_SENSOR) or None
     for acc_num in account_numbers:
         account_data = _get_account_data(coordinator, acc_num)
 
@@ -411,6 +426,8 @@ async def async_setup_entry(
                     include_public_products=include_public_products,
                     public_device_id=public_device_id,
                     public_products_coordinator=public_products_coordinator,
+                    hass=hass,
+                    house_power_sensor_entity_id=house_power_sensor,
                 )
             )
             continue
@@ -2071,4 +2088,181 @@ class OctopusLastChargingSessionSensor(OctopusCoordinatorEntity, SensorEntity):
             "session_type": session.get("type"),
             "state_of_charge_change": session.get("soc_change"),
             "state_of_charge_final": session.get("soc_final"),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Power factor estimation sensor
+# ---------------------------------------------------------------------------
+
+# Maximum gap (in hours) between consecutive house-sensor samples before the
+# accumulation window is considered broken and the sample pair is discarded.
+_PF_MAX_GAP_HOURS = 1.0
+
+# Maximum relative change in PF compared to the previous accepted estimate.
+# Changes larger than this are discarded as unreliable.
+_PF_STABILITY_THRESHOLD = 0.20
+
+
+class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
+    """Estimate the household power factor from utility and apparent-power readings."""
+
+    _attr_translation_key = "power_factor_estimate"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_suggested_display_precision = 2
+    _attr_icon = "mdi:angle-acute"
+
+    def __init__(
+        self,
+        account_number: str,
+        coordinator,
+        *,
+        hass: HomeAssistant,
+        house_power_sensor_entity_id: str,
+    ) -> None:
+        super().__init__(account_number, coordinator)
+        self._attr_unique_id = f"octopus_{account_number}_power_factor_estimate"
+        self._house_sensor_id = house_power_sensor_entity_id
+        self._hass = hass
+
+        # Accumulator state
+        self._accumulated_wh: float = 0.0
+        self._last_power_w: float | None = None
+        self._last_power_time: datetime | None = None
+
+        # Last utility reading end timestamp (to detect new readings)
+        self._last_reading_end: str | None = None
+
+        # Accepted PF value
+        self._power_factor: float | None = None
+
+        # Unsubscribe handle for state tracking
+        self._unsub_state: callable | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to house sensor state changes when added to HA."""
+        await super().async_added_to_hass()
+        self._unsub_state = async_track_state_change_event(
+            self._hass, [self._house_sensor_id], self._async_house_sensor_changed
+        )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unsubscribe from state tracking when removed."""
+        if self._unsub_state is not None:
+            self._unsub_state()
+            self._unsub_state = None
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def _async_house_sensor_changed(self, event: Event) -> None:
+        """Accumulate apparent energy from house sensor updates."""
+        new_state = event.data.get("new_state")
+        if new_state is None or new_state.state in (None, "unknown", "unavailable"):
+            return
+
+        try:
+            power_w = float(new_state.state)
+        except (TypeError, ValueError):
+            return
+
+        if power_w < 0:
+            return
+
+        now = utcnow()
+
+        if self._last_power_w is not None and self._last_power_time is not None:
+            delta_hours = (now - self._last_power_time).total_seconds() / 3600.0
+            if 0 < delta_hours <= _PF_MAX_GAP_HOURS:
+                # Trapezoidal integration
+                avg_power = (self._last_power_w + power_w) / 2.0
+                self._accumulated_wh += avg_power * delta_hours
+
+        self._last_power_w = power_w
+        self._last_power_time = now
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Calculate PF when a new utility reading arrives."""
+        account_data = _get_account_data(self.coordinator, self._account_number)
+        if not account_data:
+            self.async_write_ha_state()
+            return
+
+        reading = account_data.get("electricity_last_reading")
+        if not reading:
+            self.async_write_ha_state()
+            return
+
+        reading_end = reading.get("end")
+        if not reading_end or reading_end == self._last_reading_end:
+            self.async_write_ha_state()
+            return
+
+        # New utility reading detected
+        self._last_reading_end = reading_end
+
+        utility_kwh_raw = reading.get("value")
+        if utility_kwh_raw is None:
+            self.async_write_ha_state()
+            return
+
+        try:
+            utility_kwh = float(utility_kwh_raw)
+        except (TypeError, ValueError):
+            self.async_write_ha_state()
+            return
+
+        if utility_kwh <= 0 or self._accumulated_wh <= 0:
+            # Reset accumulator for the next period even if we can't compute PF
+            self._accumulated_wh = 0.0
+            self.async_write_ha_state()
+            return
+
+        apparent_kvah = self._accumulated_wh / 1000.0
+        new_pf = utility_kwh / apparent_kvah
+        new_pf = max(0.0, min(1.0, new_pf))
+
+        # Stability filter
+        if self._power_factor is not None and self._power_factor > 0:
+            relative_change = abs(new_pf - self._power_factor) / self._power_factor
+            if relative_change > _PF_STABILITY_THRESHOLD:
+                _LOGGER.debug(
+                    "Power factor change %.2f -> %.2f (%.0f%%) exceeds threshold, "
+                    "discarding",
+                    self._power_factor,
+                    new_pf,
+                    relative_change * 100,
+                )
+                self._accumulated_wh = 0.0
+                self.async_write_ha_state()
+                return
+
+        self._power_factor = round(new_pf, 4)
+        self._accumulated_wh = 0.0
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self) -> float | None:
+        return self._power_factor
+
+    @property
+    def available(self) -> bool:
+        return (
+            self.coordinator is not None
+            and self.coordinator.last_update_success
+            and self._power_factor is not None
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        account_data = _get_account_data(self.coordinator, self._account_number) or {}
+        reading = account_data.get("electricity_last_reading") or {}
+        return {
+            "house_sensor": self._house_sensor_id,
+            "utility_reading_kwh": reading.get("value"),
+            "utility_reading_start": reading.get("start"),
+            "utility_reading_end": reading.get("end"),
+            "accumulated_apparent_energy_wh": round(self._accumulated_wh, 2),
+            "last_apparent_power_w": self._last_power_w,
         }

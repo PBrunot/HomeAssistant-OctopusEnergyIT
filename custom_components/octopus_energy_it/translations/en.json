@@ -39,6 +39,17 @@
       }
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Octopus Energy Italy options",
+        "description": "Optional: select a sensor that reports the instantaneous apparent power (W) of your house to enable a power-factor estimate.",
+        "data": {
+          "house_power_sensor": "House apparent-power sensor"
+        }
+      }
+    }
+  },
   "device": {
     "public_tariffs": {
       "name": "Octopus Energy public tariffs"
@@ -277,6 +288,9 @@
           "up_to_date": "Up to date",
           "retrying": "Retrying"
         }
+      },
+      "power_factor_estimate": {
+        "name": "Power factor estimate"
       }
     },
     "binary_sensor": {

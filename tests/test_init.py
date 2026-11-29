@@ -172,6 +172,8 @@ def _entry(entry_id="entry-1", data=None, state=ConfigEntryState.LOADED):
         data=data
         or {"email": "a@example.com", "password": "pw", "account_numbers": [ACCOUNT]},
         runtime_data=None,
+        async_on_unload=lambda _cb: None,
+        add_update_listener=lambda _cb: _cb,
     )
 
 
