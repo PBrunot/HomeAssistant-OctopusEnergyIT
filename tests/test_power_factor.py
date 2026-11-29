@@ -7,12 +7,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from custom_components.octopus_energy_it import statistics as stats_mod
 from custom_components.octopus_energy_it.sensor import (
     OctopusPowerFactorEstimateSensor,
     _build_sensors_for_account,
     _reading_intervals_from_coordinator,
     compute_retroactive_pf,
 )
+from custom_components.octopus_energy_it.statistics import StatisticsImporter
 
 ACCOUNT_NUMBER = "A-TEST1234"
 
@@ -35,6 +37,9 @@ def _make_coordinator(account_data: dict | None = None) -> MagicMock:
 def _make_hass() -> MagicMock:
     hass = MagicMock()
     hass.data = {}
+    # Scheduled coroutines are not run by these unit tests; close them so
+    # Python does not warn about never-awaited coroutines.
+    hass.async_create_task = MagicMock(side_effect=lambda coro, **_kw: coro.close())
     return hass
 
 
@@ -432,8 +437,10 @@ class TestAttributesAndAvailability:
             "accumulated_apparent_energy_wh",
             "last_apparent_power_w",
             "retroactive_pf_computed",
+            "statistic_id",
         }
         assert set(attrs.keys()) == expected_keys
+        assert attrs["statistic_id"] == "octopus_energy_it:a_test1234_power_factor"
 
     def test_house_sensor_attribute(self):
         """The house_sensor attribute reflects the configured entity ID."""
@@ -545,7 +552,8 @@ class TestRetroactivePF:
 
         results = compute_retroactive_pf(power_states, intervals)
         assert len(results) == 1
-        assert results[0] == pytest.approx(0.8, abs=0.001)
+        assert results[0][:2] == (t0, t_end)
+        assert results[0][2] == pytest.approx(0.8, abs=0.001)
 
     def test_compute_retroactive_pf_no_states(self):
         """No power states in window produces no results."""
@@ -573,7 +581,7 @@ class TestRetroactivePF:
         intervals = [(t0, t1, 1.0)]
         results = compute_retroactive_pf(power_states, intervals)
         assert len(results) == 1
-        assert results[0] == pytest.approx(1.0)
+        assert results[0][2] == pytest.approx(1.0)
 
     def test_compute_retroactive_pf_gap_rejection(self):
         """Gaps > 1 hour in power states are rejected (no accumulation)."""
@@ -585,6 +593,24 @@ class TestRetroactivePF:
         results = compute_retroactive_pf(power_states, intervals)
         # Gap is 3h > 1h, so no accumulation happens -> no PF
         assert results == []
+
+    def test_compute_retroactive_pf_insufficient_coverage(self):
+        """An interval mostly without samples is skipped, not overestimated."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+        # Samples cover 12 of 24 hours: apparent energy would be undercounted.
+        power_states = [(t0 + timedelta(minutes=i * 30), 1000.0) for i in range(25)]
+        intervals = [(t0, t0 + timedelta(hours=24), 10.0)]
+        assert compute_retroactive_pf(power_states, intervals) == []
+
+    def test_compute_retroactive_pf_sufficient_coverage(self):
+        """Coverage at the threshold still produces a PF."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+        # 9 of 10 hours sampled at 1000 W: 9 kVAh apparent, 7.2 kWh real.
+        power_states = [(t0 + timedelta(minutes=i * 30), 1000.0) for i in range(19)]
+        intervals = [(t0, t0 + timedelta(hours=10), 7.2)]
+        results = compute_retroactive_pf(power_states, intervals)
+        assert len(results) == 1
+        assert results[0][2] == pytest.approx(0.8, abs=0.001)
 
 
 # ---------------------------------------------------------------------------
@@ -602,6 +628,68 @@ def _make_state_obj(state_value: str, last_changed: datetime) -> MagicMock:
 
 class TestRetroactivePFIntegration:
     """Test the async retroactive PF flow with mocked recorder."""
+
+    @pytest.mark.asyncio
+    async def test_imports_hourly_statistics_at_reading_hours(self):
+        """PF statistics land on the hours of the reading, not on the poll time."""
+        t0 = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+        account_data = {
+            "electricity_pod": "IT001E00000000001",
+            "electricity_last_reading": {"value": 1.6},
+            "electricity_readings": [
+                {"readAt": "2024-01-01T00:00:00Z", "value": 100.0},
+                {"readAt": "2024-01-01T02:00:00Z", "value": 101.6},
+            ],
+        }
+        sensor, coordinator = _make_sensor(account_data)
+        coordinator.statistics = StatisticsImporter(_make_hass())
+        mock_states = [
+            _make_state_obj("1000", t0 + timedelta(minutes=i * 30)) for i in range(5)
+        ]
+        mock_instance = MagicMock()
+        mock_instance.async_add_executor_job = AsyncMock(
+            side_effect=lambda fn, *args, **kw: fn(*args, **kw)
+        )
+        added = []
+        with (
+            patch(
+                "custom_components.octopus_energy_it.sensor.get_instance",
+                return_value=mock_instance,
+            ),
+            patch(
+                "custom_components.octopus_energy_it.sensor.state_changes_during_period",
+                return_value={"sensor.house_power": mock_states},
+            ),
+            patch(
+                "custom_components.octopus_energy_it.sensor.utcnow",
+                # Reading reached the API two days later.
+                return_value=t0 + timedelta(days=2),
+            ),
+            patch.object(
+                stats_mod,
+                "async_add_external_statistics",
+                side_effect=lambda _hass, meta, rows: added.append((meta, rows)),
+            ),
+        ):
+            await sensor._async_do_retroactive_pf()
+
+        assert len(added) == 1
+        meta, rows = added[0]
+        assert meta["statistic_id"] == "octopus_energy_it:a_test1234_power_factor"
+        assert meta["has_sum"] is False
+        assert meta["mean_type"] == stats_mod.StatisticMeanType.ARITHMETIC
+        assert meta["unit_of_measurement"] is None
+        assert [row["start"] for row in rows] == [t0, t0 + timedelta(hours=1)]
+        assert all(row["mean"] == pytest.approx(0.8, abs=0.001) for row in rows)
+
+    def test_new_reading_schedules_statistics_refresh(self):
+        """A new utility reading triggers the aligned history computation."""
+        sensor, _ = _make_sensor()
+        sensor._handle_coordinator_update()
+        assert sensor._hass.async_create_task.call_count == 1
+        # The same reading does not schedule it again.
+        sensor._handle_coordinator_update()
+        assert sensor._hass.async_create_task.call_count == 1
 
     @pytest.mark.asyncio
     async def test_seeds_initial_pf_from_history(self):

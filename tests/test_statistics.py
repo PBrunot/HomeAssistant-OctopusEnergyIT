@@ -17,6 +17,7 @@ from custom_components.octopus_energy_it.statistics import (
     StatisticsImporter,
     collapse_to_midnight,
     period_rows,
+    power_factor_rows,
     readings_to_points,
     reconcile_rows,
     statistic_id,
@@ -490,3 +491,68 @@ class TestReconcileRows:
         assert all(
             b >= a for a, b in itertools.pairwise(v for _, v in sorted(merged.items()))
         )
+
+
+class TestPowerFactorStatistics:
+    """Hourly PF means at the hours each reading interval covers."""
+
+    def test_rows_cover_each_hour_of_the_interval(self):
+        t0 = _local_midnight(2026, 11, 1)
+        rows = power_factor_rows([(t0, t0 + timedelta(days=1), 0.85)])
+        assert len(rows) == 24
+        assert rows[0] == {"start": t0, "mean": 0.85, "min": 0.85, "max": 0.85}
+        assert rows[-1]["start"] == t0 + timedelta(hours=23)
+
+    def test_unaligned_boundaries_use_hour_midpoint(self):
+        t0 = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+        boundary = t0 + timedelta(hours=1, minutes=20)
+        rows = power_factor_rows(
+            [(t0, boundary, 0.9), (boundary, t0 + timedelta(hours=3), 0.7)]
+        )
+        # 01:00-02:00 has its midpoint (01:30) in the second interval.
+        assert [(row["start"].hour, row["mean"]) for row in rows] == [
+            (0, 0.9),
+            (1, 0.7),
+            (2, 0.7),
+        ]
+
+    def test_invalid_values_and_empty_intervals_are_skipped(self):
+        t0 = datetime(2026, 11, 1, tzinfo=UTC)
+        one_hour = t0 + timedelta(hours=1)
+        assert (
+            power_factor_rows(
+                [
+                    (t0, one_hour, 0.0),
+                    (t0, one_hour, 1.5),
+                    (t0, one_hour, math.nan),
+                    (one_hour, t0, 0.9),
+                ]
+            )
+            == []
+        )
+
+    def test_later_interval_wins_for_same_hour(self):
+        t0 = datetime(2026, 11, 1, tzinfo=UTC)
+        rows = power_factor_rows(
+            [(t0, t0 + timedelta(hours=1), 0.9), (t0, t0 + timedelta(hours=1), 0.8)]
+        )
+        assert [row["mean"] for row in rows] == [0.8]
+
+    def test_import_writes_metadata_and_skips_unchanged(self):
+        t0 = datetime(2026, 11, 1, tzinfo=UTC)
+        intervals = [(t0, t0 + timedelta(hours=2), 0.8)]
+        importer = StatisticsImporter(MagicMock())
+        with patch.object(stats_mod, "async_add_external_statistics") as add:
+            assert importer.import_power_factor("A-1", intervals) == 2
+            assert importer.import_power_factor("A-1", intervals) == 0
+            assert importer.import_power_factor("A-1", []) == 0
+            revised = [(t0, t0 + timedelta(hours=2), 0.75)]
+            assert importer.import_power_factor("A-1", revised) == 2
+        assert add.call_count == 2
+        meta = add.call_args_list[0].args[1]
+        assert meta["statistic_id"] == "octopus_energy_it:a_1_power_factor"
+        assert meta["mean_type"] == stats_mod.StatisticMeanType.ARITHMETIC
+        assert meta["has_sum"] is False
+        assert meta["unit_class"] is None
+        assert meta["unit_of_measurement"] is None
+        assert meta["name"] == "Octopus A-1 power factor"

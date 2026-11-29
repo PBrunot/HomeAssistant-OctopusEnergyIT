@@ -1,5 +1,6 @@
 """Sensor platform of the Octopus Energy Italy integration."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import logging
@@ -24,6 +25,7 @@ from .const import CONF_HOUSE_POWER_SENSOR
 from .data_processor import device_battery_size_kwh, device_model
 from .entity import OctopusCoordinatorEntity, OctopusPublicProductsEntity, boost_flags
 from .history import HISTORY_STATES
+from .statistics import POWER_FACTOR, StatisticsImporter, statistic_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2107,6 +2109,10 @@ _PF_STABILITY_THRESHOLD = 0.20
 
 _PF_RETROACTIVE_DAYS = 7
 
+# Minimum share of a reading interval covered by integrated house-sensor
+# samples. Missing samples undercount apparent energy and overstate PF.
+_PF_MIN_COVERAGE = 0.9
+
 
 def _reading_intervals_from_coordinator(
     readings: list[dict[str, Any]],
@@ -2151,7 +2157,7 @@ def _reading_intervals_from_coordinator(
 def compute_retroactive_pf(
     power_states: list[tuple[datetime, float]],
     reading_intervals: list[tuple[datetime, datetime, float]],
-) -> list[float]:
+) -> list[tuple[datetime, datetime, float]]:
     """Compute PF for each reading interval using historical power states.
 
     *power_states* is a list of ``(datetime, watts)`` tuples sorted by time.
@@ -2160,29 +2166,34 @@ def compute_retroactive_pf(
     For each interval the function filters power states within the window,
     applies the same trapezoidal integration with 1-hour gap rejection used
     by the live sensor, then computes ``PF = utility_kwh / apparent_kvah``
-    clamped to [0, 1].  Returns a list of valid PF values (one per interval
-    that had enough data).
+    clamped to [0, 1]. Intervals whose integrated samples cover less than
+    ``_PF_MIN_COVERAGE`` of their duration are skipped: missing samples would
+    undercount apparent energy and overstate PF. Returns ``(start, end, pf)``
+    for each interval that had enough data.
     """
-    results: list[float] = []
+    results: list[tuple[datetime, datetime, float]] = []
     for start, end, utility_kwh in reading_intervals:
-        if utility_kwh <= 0:
+        interval_hours = (end - start).total_seconds() / 3600.0
+        if utility_kwh <= 0 or interval_hours <= 0:
             continue
         # Filter power states in [start, end]
         window = [(t, w) for t, w in power_states if start <= t <= end]
         if len(window) < 2:
             continue
         accumulated_wh = 0.0
+        covered_hours = 0.0
         for i in range(1, len(window)):
             t_prev, w_prev = window[i - 1]
             t_curr, w_curr = window[i]
             delta_hours = (t_curr - t_prev).total_seconds() / 3600.0
             if 0 < delta_hours <= _PF_MAX_GAP_HOURS:
                 accumulated_wh += (w_prev + w_curr) / 2.0 * delta_hours
-        if accumulated_wh <= 0:
+                covered_hours += delta_hours
+        if accumulated_wh <= 0 or covered_hours < _PF_MIN_COVERAGE * interval_hours:
             continue
         pf = utility_kwh / (accumulated_wh / 1000.0)
         pf = max(0.0, min(1.0, pf))
-        results.append(round(pf, 4))
+        results.append((start, end, round(pf, 4)))
     return results
 
 
@@ -2224,6 +2235,9 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
 
         # Unsubscribe handle for state tracking
         self._unsub_state: callable | None = None
+
+        # Serialises recorder history reads and PF statistics imports
+        self._history_lock = asyncio.Lock()
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to house sensor state changes when added to HA."""
@@ -2285,8 +2299,10 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
             self.async_write_ha_state()
             return
 
-        # New utility reading detected
+        # New utility reading detected: refresh the hourly PF statistics
+        # from recorder history aligned with the reading intervals.
         self._last_reading_end = reading_end
+        self._hass.async_create_task(self._async_retroactive_pf(), eager_start=False)
 
         utility_kwh_raw = reading.get("value")
         if utility_kwh_raw is None:
@@ -2340,7 +2356,16 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
             )
 
     async def _async_do_retroactive_pf(self) -> None:
-        """Read recorder history and compute PF from past reading intervals."""
+        """Compute PF per past reading interval and import hourly statistics."""
+        async with self._history_lock:
+            await self._async_compute_history_pf()
+
+    async def _async_compute_history_pf(self) -> None:
+        """Read recorder history and compute PF from past reading intervals.
+
+        Each interval's PF is written as hourly external statistics at the
+        hours the reading covers, not when the reading reached the API.
+        """
         account_data = _get_account_data(self.coordinator, self._account_number)
         if not account_data:
             return
@@ -2391,9 +2416,13 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
         if not pf_values:
             return
 
+        importer = getattr(self.coordinator, "statistics", None)
+        if isinstance(importer, StatisticsImporter):
+            importer.import_power_factor(self._account_number, pf_values)
+
         # Only seed if no live value has arrived yet
         if self._power_factor is None:
-            self._power_factor = pf_values[-1]
+            self._power_factor = pf_values[-1][2]
             self._retroactive_computed = True
             self.async_write_ha_state()
 
@@ -2421,4 +2450,5 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
             "accumulated_apparent_energy_wh": round(self._accumulated_wh, 2),
             "last_apparent_power_w": self._last_power_w,
             "retroactive_pf_computed": self._retroactive_computed,
+            "statistic_id": statistic_id(self._account_number, POWER_FACTOR),
         }

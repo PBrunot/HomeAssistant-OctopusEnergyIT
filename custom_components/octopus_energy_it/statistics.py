@@ -47,12 +47,16 @@ _LOGGER = logging.getLogger(__name__)
 ELECTRICITY = "electricity_consumption"
 ELECTRICITY_COST = "electricity_cost"
 GAS = "gas_consumption"
+POWER_FACTOR = "power_factor"
 
 _NAMES = {
     ELECTRICITY: "Octopus {account} electricity consumption",
     ELECTRICITY_COST: "Octopus {account} electricity cost",
     GAS: "Octopus {account} gas consumption",
+    POWER_FACTOR: "Octopus {account} power factor",
 }
+
+_HOUR = timedelta(hours=1)
 
 
 @dataclass(frozen=True)
@@ -228,6 +232,34 @@ def collapse_to_midnight(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def power_factor_rows(
+    intervals: Iterable[tuple[datetime, datetime, float]],
+) -> list[dict[str, Any]]:
+    """Return one hourly mean row per hour covered by a PF reading interval.
+
+    *intervals* are ``(start, end, pf)`` tuples. A PF is the ratio of the
+    utility's real energy to the measured apparent energy over the whole
+    interval, so every hour of the interval receives the same value. An hour
+    belongs to the interval containing its midpoint, so adjacent intervals
+    that do not end on an hour boundary never write the same hour twice.
+    Later intervals win for identical hours.
+    """
+    hours: dict[datetime, float] = {}
+    for start, end, pf in intervals:
+        start, end = dt_util.as_utc(start), dt_util.as_utc(end)
+        if not math.isfinite(pf) or not 0 < pf <= 1 or end <= start:
+            continue
+        hour = start.replace(minute=0, second=0, microsecond=0)
+        while hour < end:
+            if start <= hour + _HOUR / 2 < end:
+                hours[hour] = pf
+            hour += _HOUR
+    return [
+        {"start": hour, "mean": pf, "min": pf, "max": pf}
+        for hour, pf in sorted(hours.items())
+    ]
+
+
 class StatisticsImporter:
     """Import and reconcile the downloaded periods of one config entry."""
 
@@ -318,6 +350,37 @@ class StatisticsImporter:
         )
         self._downloads[stat_id] = fingerprint
         _LOGGER.debug("Imported %d rows into %s", len(rows), stat_id)
+        return len(rows)
+
+    def import_power_factor(
+        self,
+        account_number: str,
+        intervals: Iterable[tuple[datetime, datetime, float]],
+    ) -> int:
+        """Write hourly PF means at the hours each reading interval covers.
+
+        Home Assistant overwrites rows written again for the same hour, so a
+        recomputed interval replaces its earlier value. Return the row count.
+        """
+        stat_id = statistic_id(account_number, POWER_FACTOR)
+        rows = power_factor_rows(intervals)
+        fingerprint = tuple((row["start"], row["mean"]) for row in rows)
+        if not rows or self._downloads.get(stat_id) == fingerprint:
+            return 0
+        metadata = StatisticMetaData(
+            mean_type=StatisticMeanType.ARITHMETIC,
+            has_sum=False,
+            name=_NAMES[POWER_FACTOR].format(account=account_number),
+            source=DOMAIN,
+            statistic_id=stat_id,
+            unit_class=None,
+            unit_of_measurement=None,
+        )
+        async_add_external_statistics(
+            self._hass, metadata, [StatisticData(**row) for row in rows]
+        )
+        self._downloads[stat_id] = fingerprint
+        _LOGGER.debug("Imported %d power factor rows into %s", len(rows), stat_id)
         return len(rows)
 
     async def async_import_account(
