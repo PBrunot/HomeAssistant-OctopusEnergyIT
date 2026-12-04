@@ -1,9 +1,12 @@
 """Sensor platform of the Octopus Energy Italy integration."""
 
 import asyncio
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+import itertools
 import logging
+import math
 import re
 from typing import Any
 
@@ -16,15 +19,19 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, UnitOfTime
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.storage import Store
 from homeassistant.util.dt import as_utc, parse_datetime as _parse_dt, utcnow
 
-from .const import CONF_HOUSE_POWER_SENSOR
-from .data_processor import device_battery_size_kwh, device_model
+from .const import CONF_HOUSE_POWER_SENSOR, DOMAIN
+from .data_processor import (
+    device_battery_size_kwh,
+    device_model,
+    electricity_register_series,
+)
 from .entity import OctopusCoordinatorEntity, OctopusPublicProductsEntity, boost_flags
-from .history import HISTORY_STATES
+from .history import HISTORY_STATES, HistorySync
 from .statistics import POWER_FACTOR, StatisticsImporter, statistic_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -2103,15 +2110,48 @@ class OctopusLastChargingSessionSensor(OctopusCoordinatorEntity, SensorEntity):
 # accumulation window is considered broken and the sample pair is discarded.
 _PF_MAX_GAP_HOURS = 1.0
 
-# Maximum relative change in PF compared to the previous accepted estimate.
-# Changes larger than this are discarded as unreliable.
-_PF_STABILITY_THRESHOLD = 0.20
-
+# Reading intervals recomputed whenever a new utility reading arrives.
 _PF_RETROACTIVE_DAYS = 7
 
 # Minimum share of a reading interval covered by integrated house-sensor
 # samples. Missing samples undercount apparent energy and overstate PF.
 _PF_MIN_COVERAGE = 0.9
+
+# Real energy cannot exceed apparent energy. A ratio slightly above 1 is
+# measurement tolerance and is stored as 1; a larger one means the house
+# sensor does not measure the metered load (wrong unit, wrong circuit), so
+# the interval is dropped rather than stored as a perfect power factor.
+_PF_MAX_RATIO = 1.05
+
+# Recorder history is read in windows of this many days to bound memory.
+_PF_CHUNK_DAYS = 7
+
+# Bump to make every installation recompute its stored PF statistics once.
+# Revision 2: house-sensor units other than W are converted (kW was read as W).
+_PF_REVISION = 2
+
+_ATTR_UNIT = "unit_of_measurement"
+
+# Multipliers to watts (or volt-amperes) for the supported house-sensor units.
+_POWER_TO_WATTS = {
+    "mW": 0.001,
+    "mVA": 0.001,
+    "W": 1.0,
+    "VA": 1.0,
+    "kW": 1000.0,
+    "kVA": 1000.0,
+    "MW": 1_000_000.0,
+}
+
+
+def _watts_factor(unit: Any) -> float | None:
+    """Return the multiplier from *unit* to watts, or None if unsupported.
+
+    A sensor without a unit is taken to report watts.
+    """
+    if unit is None or unit == "":
+        return 1.0
+    return _POWER_TO_WATTS.get(unit) if isinstance(unit, str) else None
 
 
 def _reading_intervals_from_coordinator(
@@ -2163,42 +2203,73 @@ def compute_retroactive_pf(
     *power_states* is a list of ``(datetime, watts)`` tuples sorted by time.
     *reading_intervals* comes from :func:`_reading_intervals_from_coordinator`.
 
-    For each interval the function filters power states within the window,
-    applies the same trapezoidal integration with 1-hour gap rejection used
-    by the live sensor, then computes ``PF = utility_kwh / apparent_kvah``
-    clamped to [0, 1]. Intervals whose integrated samples cover less than
-    ``_PF_MIN_COVERAGE`` of their duration are skipped: missing samples would
-    undercount apparent energy and overstate PF. Returns ``(start, end, pf)``
-    for each interval that had enough data.
+    Apparent energy is a left Riemann sum: every sample holds its value until
+    the next one, clipped to the interval. The recorder stores a state only
+    when it changes, so a long steady period followed by a jump is a step,
+    not a ramp. Sample pairs more than ``_PF_MAX_GAP_HOURS`` apart are not
+    integrated. Then ``PF = utility_kwh / apparent_kvah``. Intervals whose
+    integrated samples cover less than ``_PF_MIN_COVERAGE`` of their duration
+    are skipped: missing samples would undercount apparent energy and
+    overstate PF.
+    A ratio up to ``_PF_MAX_RATIO`` is stored as 1; a larger one is skipped
+    as implausible. Returns ``(start, end, pf)`` for each accepted interval.
     """
     results: list[tuple[datetime, datetime, float]] = []
     for start, end, utility_kwh in reading_intervals:
         interval_hours = (end - start).total_seconds() / 3600.0
         if utility_kwh <= 0 or interval_hours <= 0:
             continue
-        # Filter power states in [start, end]
-        window = [(t, w) for t, w in power_states if start <= t <= end]
-        if len(window) < 2:
-            continue
         accumulated_wh = 0.0
         covered_hours = 0.0
-        for i in range(1, len(window)):
-            t_prev, w_prev = window[i - 1]
-            t_curr, w_curr = window[i]
-            delta_hours = (t_curr - t_prev).total_seconds() / 3600.0
-            if 0 < delta_hours <= _PF_MAX_GAP_HOURS:
-                accumulated_wh += (w_prev + w_curr) / 2.0 * delta_hours
-                covered_hours += delta_hours
+        for (t_prev, w_prev), (t_curr, _w_curr) in itertools.pairwise(power_states):
+            if t_curr <= start or t_prev >= end:
+                continue
+            if (t_curr - t_prev).total_seconds() / 3600.0 > _PF_MAX_GAP_HOURS:
+                continue
+            held = min(t_curr, end) - max(t_prev, start)
+            held_hours = held.total_seconds() / 3600.0
+            accumulated_wh += w_prev * held_hours
+            covered_hours += held_hours
         if accumulated_wh <= 0 or covered_hours < _PF_MIN_COVERAGE * interval_hours:
             continue
         pf = utility_kwh / (accumulated_wh / 1000.0)
-        pf = max(0.0, min(1.0, pf))
-        results.append((start, end, round(pf, 4)))
+        if pf > _PF_MAX_RATIO:
+            _LOGGER.debug(
+                "Skipping power factor for %s to %s: %.3f kWh metered against "
+                "%.3f kVAh measured (ratio %.2f)",
+                start.isoformat(),
+                end.isoformat(),
+                utility_kwh,
+                accumulated_wh / 1000.0,
+                pf,
+            )
+            continue
+        results.append((start, end, round(min(1.0, pf), 4)))
     return results
 
 
+def _interval_chunks(
+    intervals: list[tuple[datetime, datetime, float]],
+) -> list[list[tuple[datetime, datetime, float]]]:
+    """Group consecutive intervals into windows of at most ``_PF_CHUNK_DAYS``."""
+    chunks: list[list[tuple[datetime, datetime, float]]] = []
+    limit = timedelta(days=_PF_CHUNK_DAYS)
+    for interval in intervals:
+        if chunks and interval[1] - chunks[-1][0][0] <= limit:
+            chunks[-1].append(interval)
+        else:
+            chunks.append([interval])
+    return chunks
+
+
 class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
-    """Estimate the household power factor from utility and apparent-power readings."""
+    """Estimate the household power factor from utility and apparent-power readings.
+
+    The state is the power factor of the most recent utility reading interval
+    that the house sensor covered. Every estimate divides the utility's energy
+    by the apparent energy recorded over the same hours, so it is computed from
+    recorder history once the (delayed) reading is available.
+    """
 
     _attr_translation_key = "power_factor_estimate"
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -2219,129 +2290,48 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
         self._house_sensor_id = house_power_sensor_entity_id
         self._hass = hass
 
-        # Accumulator state
-        self._accumulated_wh: float = 0.0
-        self._last_power_w: float | None = None
-        self._last_power_time: datetime | None = None
-
         # Last utility reading end timestamp (to detect new readings)
         self._last_reading_end: str | None = None
 
-        # Accepted PF value
+        # Latest estimate and the reading interval it belongs to
         self._power_factor: float | None = None
+        self._estimate_start: datetime | None = None
+        self._estimate_end: datetime | None = None
 
-        # Retroactive computation flag
-        self._retroactive_computed: bool = False
+        # Unit of the house sensor as last seen, and whether an unsupported
+        # one was reported already
+        self._house_unit: str | None = None
+        self._unit_warned = False
 
-        # Unsubscribe handle for state tracking
-        self._unsub_state: callable | None = None
+        # Revision of the stored statistics; None until read from disk
+        stat_id = statistic_id(account_number, POWER_FACTOR)
+        self._store = Store(hass, 1, f"{DOMAIN}.{stat_id.partition(':')[2]}")
+        self._revision: int | None = None
+
+        # True while a computation is waiting for the house sensor state
+        self._retry = False
 
         # Serialises recorder history reads and PF statistics imports
         self._history_lock = asyncio.Lock()
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to house sensor state changes when added to HA."""
+        """Compute the estimates from recorder history when added to HA."""
         await super().async_added_to_hass()
-        self._unsub_state = async_track_state_change_event(
-            self._hass, [self._house_sensor_id], self._async_house_sensor_changed
-        )
         self._hass.async_create_task(self._async_retroactive_pf(), eager_start=False)
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Unsubscribe from state tracking when removed."""
-        if self._unsub_state is not None:
-            self._unsub_state()
-            self._unsub_state = None
-        await super().async_will_remove_from_hass()
-
-    @callback
-    def _async_house_sensor_changed(self, event: Event) -> None:
-        """Accumulate apparent energy from house sensor updates."""
-        new_state = event.data.get("new_state")
-        if new_state is None or new_state.state in (None, "unknown", "unavailable"):
-            return
-
-        try:
-            power_w = float(new_state.state)
-        except (TypeError, ValueError):
-            return
-
-        if power_w < 0:
-            return
-
-        now = utcnow()
-
-        if self._last_power_w is not None and self._last_power_time is not None:
-            delta_hours = (now - self._last_power_time).total_seconds() / 3600.0
-            if 0 < delta_hours <= _PF_MAX_GAP_HOURS:
-                # Trapezoidal integration
-                avg_power = (self._last_power_w + power_w) / 2.0
-                self._accumulated_wh += avg_power * delta_hours
-
-        self._last_power_w = power_w
-        self._last_power_time = now
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        """Calculate PF when a new utility reading arrives."""
+        """Recompute the estimates when a new utility reading arrives."""
         account_data = _get_account_data(self.coordinator, self._account_number)
-        if not account_data:
-            self.async_write_ha_state()
-            return
-
-        reading = account_data.get("electricity_last_reading")
-        if not reading:
-            self.async_write_ha_state()
-            return
-
+        reading = (account_data or {}).get("electricity_last_reading") or {}
         reading_end = reading.get("end")
-        if not reading_end or reading_end == self._last_reading_end:
-            self.async_write_ha_state()
-            return
-
-        # New utility reading detected: refresh the hourly PF statistics
-        # from recorder history aligned with the reading intervals.
-        self._last_reading_end = reading_end
-        self._hass.async_create_task(self._async_retroactive_pf(), eager_start=False)
-
-        utility_kwh_raw = reading.get("value")
-        if utility_kwh_raw is None:
-            self.async_write_ha_state()
-            return
-
-        try:
-            utility_kwh = float(utility_kwh_raw)
-        except (TypeError, ValueError):
-            self.async_write_ha_state()
-            return
-
-        if utility_kwh <= 0 or self._accumulated_wh <= 0:
-            # Reset accumulator for the next period even if we can't compute PF
-            self._accumulated_wh = 0.0
-            self.async_write_ha_state()
-            return
-
-        apparent_kvah = self._accumulated_wh / 1000.0
-        new_pf = utility_kwh / apparent_kvah
-        new_pf = max(0.0, min(1.0, new_pf))
-
-        # Stability filter
-        if self._power_factor is not None and self._power_factor > 0:
-            relative_change = abs(new_pf - self._power_factor) / self._power_factor
-            if relative_change > _PF_STABILITY_THRESHOLD:
-                _LOGGER.debug(
-                    "Power factor change %.2f -> %.2f (%.0f%%) exceeds threshold, "
-                    "discarding",
-                    self._power_factor,
-                    new_pf,
-                    relative_change * 100,
-                )
-                self._accumulated_wh = 0.0
-                self.async_write_ha_state()
-                return
-
-        self._power_factor = round(new_pf, 4)
-        self._accumulated_wh = 0.0
+        if self._retry or (reading_end and reading_end != self._last_reading_end):
+            if reading_end:
+                self._last_reading_end = reading_end
+            self._retry = False
+            self._hass.async_create_task(
+                self._async_retroactive_pf(), eager_start=False
+            )
         self.async_write_ha_state()
 
     async def _async_retroactive_pf(self) -> None:
@@ -2360,38 +2350,42 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
         async with self._history_lock:
             await self._async_compute_history_pf()
 
-    async def _async_compute_history_pf(self) -> None:
-        """Read recorder history and compute PF from past reading intervals.
+    def _house_unit_factor(self) -> tuple[bool, float | None]:
+        """Return (state known, multiplier to watts) of the house sensor now."""
+        state = self._hass.states.get(self._house_sensor_id)
+        if state is None:
+            return False, None
+        unit = state.attributes.get(_ATTR_UNIT)
+        self._house_unit = unit if isinstance(unit, str) else None
+        factor = _watts_factor(unit)
+        if factor is None and not self._unit_warned:
+            self._unit_warned = True
+            _LOGGER.warning(
+                "Power factor estimate: %s reports %r, which is not a power "
+                "unit; use a sensor in W, kW, VA or kVA",
+                self._house_sensor_id,
+                unit,
+            )
+        return True, factor
 
-        Each interval's PF is written as hourly external statistics at the
-        hours the reading covers, not when the reading reached the API.
+    async def _async_power_states(
+        self, start: datetime, end: datetime, fallback_factor: float | None
+    ) -> tuple[list[tuple[datetime, float]], bool]:
+        """Return recorded ``(time, watts)`` samples and whether any was converted.
+
+        Each sample is converted with the unit recorded with it, falling back
+        to the sensor's current unit, so a unit change is handled as well.
         """
-        account_data = _get_account_data(self.coordinator, self._account_number)
-        if not account_data:
-            return
-
-        readings = account_data.get("electricity_readings") or []
-        intervals = _reading_intervals_from_coordinator(readings)
-        if not intervals:
-            return
-
-        # Determine lookback start
-        earliest = intervals[0][0]
-        lookback_limit = utcnow() - timedelta(days=_PF_RETROACTIVE_DAYS)
-        start_time = max(earliest, lookback_limit)
-
-        # Query recorder for house sensor states
         history = await get_instance(self._hass).async_add_executor_job(
             state_changes_during_period,
             self._hass,
-            start_time,
-            None,
+            start,
+            end,
             self._house_sensor_id,
         )
-
-        state_list = history.get(self._house_sensor_id, [])
         power_states: list[tuple[datetime, float]] = []
-        for state_obj in state_list:
+        converted = False
+        for state_obj in (history or {}).get(self._house_sensor_id, []):
             raw = state_obj.state
             if raw in (None, "unknown", "unavailable"):
                 continue
@@ -2399,32 +2393,98 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
                 val = float(raw)
             except (TypeError, ValueError):
                 continue
-            if val < 0:
-                continue
+            attributes = getattr(state_obj, "attributes", None)
+            factor = fallback_factor
+            if isinstance(attributes, Mapping) and attributes.get(_ATTR_UNIT):
+                factor = _watts_factor(attributes[_ATTR_UNIT])
             ts = state_obj.last_changed
-            if ts is not None:
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=UTC)
-                power_states.append((ts, val))
-
-        if not power_states:
-            return
-
+            if factor is None or ts is None or not math.isfinite(val) or val < 0:
+                continue
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=UTC)
+            converted = converted or factor != 1.0
+            power_states.append((ts, val * factor))
         power_states.sort(key=lambda x: x[0])
+        return power_states, converted
 
-        pf_values = compute_retroactive_pf(power_states, intervals)
-        if not pf_values:
+    async def _async_compute_history_pf(self) -> None:
+        """Read recorder history and compute PF from past reading intervals.
+
+        Each interval's PF is written as hourly external statistics at the
+        hours the reading covers, not when the reading reached the API.
+
+        The first run of a statistics revision covers every stored reading,
+        so values written by an earlier revision are corrected as far back as
+        the recorder keeps the house sensor. If the sensor needs a unit
+        conversion, those earlier values were computed from unconverted
+        samples: the statistic is cleared first, so that hours which can no
+        longer be recomputed do not keep a wrong value.
+        """
+        account_data = _get_account_data(self.coordinator, self._account_number)
+        if not account_data:
             return
+
+        known, fallback_factor = self._house_unit_factor()
+        if not known:
+            # The house sensor is not loaded yet; try on the next update.
+            self._retry = True
+            return
+
+        if self._revision is None:
+            stored = await self._store.async_load() or {}
+            self._revision = int(stored.get("revision", 0))
+        rebuild = self._revision < _PF_REVISION
+
+        readings = account_data.get("electricity_readings") or []
+        history = getattr(self.coordinator, "history", None)
+        if rebuild and isinstance(history, HistorySync):
+            readings = electricity_register_series(
+                [
+                    *await history.async_readings(self._account_number, "electricity"),
+                    *readings,
+                ],
+                account_data.get("electricity_pod"),
+            )
+        intervals = _reading_intervals_from_coordinator(readings)
+        if not rebuild:
+            limit = utcnow() - timedelta(days=_PF_RETROACTIVE_DAYS)
+            intervals = [interval for interval in intervals if interval[0] >= limit]
+        if not intervals:
+            return
+
+        pf_values: list[tuple[datetime, datetime, float]] = []
+        converted = fallback_factor not in (None, 1.0)
+        for chunk in _interval_chunks(intervals):
+            power_states, chunk_converted = await self._async_power_states(
+                chunk[0][0], chunk[-1][1], fallback_factor
+            )
+            converted = converted or chunk_converted
+            pf_values.extend(compute_retroactive_pf(power_states, chunk))
 
         importer = getattr(self.coordinator, "statistics", None)
         if isinstance(importer, StatisticsImporter):
-            importer.import_power_factor(self._account_number, pf_values)
+            if rebuild and converted:
+                importer.clear_power_factor(self._account_number)
+            written = importer.import_power_factor(self._account_number, pf_values)
+            if rebuild:
+                _LOGGER.info(
+                    "Power factor statistics rebuilt from %d reading intervals: "
+                    "%d estimates, %d hourly rows written%s",
+                    len(intervals),
+                    len(pf_values),
+                    written,
+                    " (earlier rows cleared)" if converted else "",
+                )
+        if rebuild:
+            await self._store.async_save({"revision": _PF_REVISION})
+            self._revision = _PF_REVISION
 
-        # Only seed if no live value has arrived yet
-        if self._power_factor is None:
-            self._power_factor = pf_values[-1][2]
-            self._retroactive_computed = True
-            self.async_write_ha_state()
+        if pf_values:
+            start, end, pf = max(pf_values, key=lambda value: value[1])
+            if self._estimate_end is None or end >= self._estimate_end:
+                self._power_factor = pf
+                self._estimate_start, self._estimate_end = start, end
+                self.async_write_ha_state()
 
     @property
     def native_value(self) -> float | None:
@@ -2444,11 +2504,15 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
         reading = account_data.get("electricity_last_reading") or {}
         return {
             "house_sensor": self._house_sensor_id,
+            "house_sensor_unit": self._house_unit,
+            "estimate_start": self._estimate_start.isoformat()
+            if self._estimate_start
+            else None,
+            "estimate_end": self._estimate_end.isoformat()
+            if self._estimate_end
+            else None,
             "utility_reading_kwh": reading.get("value"),
             "utility_reading_start": reading.get("start"),
             "utility_reading_end": reading.get("end"),
-            "accumulated_apparent_energy_wh": round(self._accumulated_wh, 2),
-            "last_apparent_power_w": self._last_power_w,
-            "retroactive_pf_computed": self._retroactive_computed,
             "statistic_id": statistic_id(self._account_number, POWER_FACTOR),
         }

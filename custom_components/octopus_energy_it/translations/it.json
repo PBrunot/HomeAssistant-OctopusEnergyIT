@@ -43,7 +43,7 @@
     "step": {
       "init": {
         "title": "Opzioni Octopus Energy Italy",
-        "description": "Facoltativo: seleziona un sensore che riporta la potenza apparente istantanea (W) della casa per abilitare la stima del fattore di potenza.",
+        "description": "Facoltativo: seleziona un sensore che riporta la potenza apparente istantanea (W, kW, VA o kVA) della casa per abilitare la stima del fattore di potenza.",
         "data": {
           "house_power_sensor": "Sensore potenza apparente casa"
         }

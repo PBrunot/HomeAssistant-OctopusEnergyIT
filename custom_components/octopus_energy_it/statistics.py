@@ -383,6 +383,16 @@ class StatisticsImporter:
         _LOGGER.debug("Imported %d power factor rows into %s", len(rows), stat_id)
         return len(rows)
 
+    def clear_power_factor(self, account_number: str) -> None:
+        """Queue the deletion of every stored PF row of *account_number*.
+
+        Recorder runs its tasks in order, so rows imported after this call
+        are kept. Used when stored values were computed from wrong input.
+        """
+        stat_id = statistic_id(account_number, POWER_FACTOR)
+        get_instance(self._hass).async_clear_statistics([stat_id])
+        self._downloads.pop(stat_id, None)
+
     async def async_import_account(
         self, account_number: str, account: dict[str, Any]
     ) -> int:

@@ -127,6 +127,15 @@ class HistorySync:
             }
         return result
 
+    async def async_readings(
+        self, account_number: str, kind: str
+    ) -> list[dict[str, Any]]:
+        """Return the stored source readings of one series (all registers)."""
+        if self._series is None:
+            self._series = await self._store.async_load() or {}
+        state = self._series.get(f"{account_number}:{kind}") or {}
+        return list(state.get("readings") or [])
+
     async def async_refresh(self, accounts: dict[str, dict[str, Any]]) -> None:
         """Advance one due series, sharing a low request budget across accounts."""
         # Recorder finishes starting only after HA starts. Waiting for its

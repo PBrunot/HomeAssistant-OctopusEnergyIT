@@ -43,7 +43,7 @@
     "step": {
       "init": {
         "title": "Octopus Energy Italy options",
-        "description": "Optional: select a sensor that reports the instantaneous apparent power (W) of your house to enable a power-factor estimate.",
+        "description": "Optional: select a sensor that reports the instantaneous apparent power (W, kW, VA or kVA) of your house to enable a power-factor estimate.",
         "data": {
           "house_power_sensor": "House apparent-power sensor"
         }
