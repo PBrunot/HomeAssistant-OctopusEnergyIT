@@ -9,12 +9,15 @@ import copy
 from datetime import UTC, date, datetime, timedelta
 import json
 import logging
+import time
 
 import aiohttp
 from homeassistant.exceptions import ConfigEntryNotReady
 import jwt
 
 from .const import (
+    BLOCK_INITIAL_DELAY,
+    BLOCK_MAX_DELAY,
     LOG_API_RESPONSES,
     LOG_TOKEN_RESPONSES,
     LOGIN_INITIAL_DELAY,
@@ -30,6 +33,10 @@ GRAPH_QL_ENDPOINT = "https://api.oeit-kraken.energy/v1/graphql/"
 GRAPHQL_REQUEST_TIMEOUT = 30  # seconds, per request
 TRANSPORT_ATTEMPTS = 2  # one retry on network/DNS errors
 TRANSPORT_RETRY_DELAY = 2  # seconds
+# Statuses that mean "requests from this client are refused" (WAF block or
+# rate limit in front of the API): retrying at once only prolongs the block.
+BLOCKED_STATUSES = (403, 429)
+ERROR_BODY_LOG_LIMIT = 500  # characters of a non-200 body kept in the log
 ELECTRICITY_LEDGER = "ELECTRICITY_LEDGER"
 
 # Global token manager to prevent redundant token requests
@@ -554,6 +561,55 @@ class OctopusEnergyITConnectionError(OctopusEnergyITError):
     """The API could not be reached or answered unexpectedly."""
 
 
+class OctopusEnergyITBlockedError(OctopusEnergyITConnectionError):
+    """The API answered HTTP 403 or 429 without a GraphQL payload."""
+
+    def __init__(self, status: int, retry_after: float | None = None) -> None:
+        """Store the HTTP *status* and the ``Retry-After`` delay, if any."""
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.retry_after = retry_after
+
+
+class _BlockState:
+    """Pause shared by all API clients after the API refused a request.
+
+    It is module-level because a config entry in setup retry builds a new
+    client on every attempt, and the refusal applies to the whole Home
+    Assistant instance, not to one client object.
+    """
+
+    def __init__(self) -> None:
+        """Start with no pause."""
+        self.count = 0
+        self.until = 0.0
+        self.status: int | None = None
+
+    @property
+    def remaining(self) -> float:
+        """Return the seconds left before requests may be sent again."""
+        return max(0.0, self.until - time.monotonic())
+
+    def record(self, status: int, retry_after: float | None = None) -> float:
+        """Register one more refusal and return the new pause in seconds."""
+        self.count += 1
+        delay = min(BLOCK_INITIAL_DELAY * 2 ** min(self.count - 1, 10), BLOCK_MAX_DELAY)
+        if retry_after:
+            delay = max(delay, retry_after)
+        self.status = status
+        self.until = time.monotonic() + delay
+        return delay
+
+    def clear(self) -> None:
+        """Forget the pause after the API answered again."""
+        self.count = 0
+        self.until = 0.0
+        self.status = None
+
+
+_BLOCK = _BlockState()
+
+
 class OctopusEnergyITRequestError(OctopusEnergyITError):
     """The API rejected a request; ``code`` holds the Kraken error code."""
 
@@ -724,17 +780,42 @@ class _GraphQLClient:
             headers=headers,
             timeout=aiohttp.ClientTimeout(total=self._timeout),
         ) as response:
-            if response.status != 200:
-                # GraphQL servers may answer 4xx with a JSON "errors" payload:
-                # hand it to the caller; anything else is a transport error.
+            if response.status == 200:
+                return await response.json(content_type=None)
+
+            # GraphQL servers may answer 4xx with a JSON "errors" payload:
+            # hand it to the caller; anything else is a transport error.
+            text = await response.text(errors="replace")
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and "errors" in payload:
+                return payload
+
+            # The headers and body say who refused the request (CDN, WAF or
+            # the API itself) and why. Response headers carry no credentials;
+            # cookies are left out anyway.
+            headers = {
+                name: value
+                for name, value in response.headers.items()
+                if name.lower() != "set-cookie"
+            }
+            _LOGGER.warning(
+                "HTTP %s from %s; headers: %s; body: %s",
+                response.status,
+                self.endpoint,
+                headers,
+                text[:ERROR_BODY_LOG_LIMIT],
+            )
+            if response.status in BLOCKED_STATUSES:
                 try:
-                    payload = await response.json(content_type=None)
+                    retry_after = float(response.headers.get("Retry-After", ""))
                 except ValueError:
-                    payload = None
-                if isinstance(payload, dict) and "errors" in payload:
-                    return payload
-                response.raise_for_status()
-            return await response.json(content_type=None)
+                    retry_after = None
+                raise OctopusEnergyITBlockedError(response.status, retry_after)
+            response.raise_for_status()
+            return payload
 
 
 class OctopusEnergyIT:
@@ -776,6 +857,11 @@ class OctopusEnergyIT:
         self._charging_sessions: dict[str, tuple[float, dict | None]] = {}
 
     @property
+    def blocked_for(self) -> float:
+        """Return the seconds left of the pause after an HTTP 403/429, else 0."""
+        return _BLOCK.remaining
+
+    @property
     def _token(self):
         """Get the current token from the token manager."""
         return self._token_manager.token
@@ -802,6 +888,14 @@ class OctopusEnergyIT:
         retry_on_token_error: bool = True,
     ) -> dict | None:
         """Execute a GraphQL request with optional auth and retry handling."""
+        if _BLOCK.remaining:
+            _LOGGER.debug(
+                "Request not sent: the API answered HTTP %s, paused for %ds more",
+                _BLOCK.status,
+                _BLOCK.remaining,
+            )
+            return None
+
         if require_auth and not await self.ensure_token():
             _LOGGER.error("Cannot execute GraphQL query without a valid token")
             return None
@@ -815,6 +909,17 @@ class OctopusEnergyIT:
                     variables=variables or {},
                 )
                 break
+            except OctopusEnergyITBlockedError as exc:
+                # No retry: more requests only keep a rate-based block alive.
+                delay = _BLOCK.record(exc.status, exc.retry_after)
+                _LOGGER.error(
+                    "The Octopus API refused the request with HTTP %s (refusal "
+                    "%s in a row); all requests are paused for %ds",
+                    exc.status,
+                    _BLOCK.count,
+                    delay,
+                )
+                return None
             except (aiohttp.ClientError, TimeoutError) as exc:
                 if attempt < TRANSPORT_ATTEMPTS:
                     # One quick retry absorbs transient DNS/network blips
@@ -831,6 +936,10 @@ class OctopusEnergyIT:
             except Exception as exc:  # noqa: BLE001 - API errors are reported as None
                 _LOGGER.error("GraphQL request failed: %s", exc)
                 return None
+
+        if _BLOCK.count:
+            _LOGGER.info("The Octopus API accepts requests again")
+            _BLOCK.clear()
 
         if (
             require_auth
@@ -897,6 +1006,10 @@ class OctopusEnergyIT:
             )
 
         next_delay = min(delay * 2, LOGIN_MAX_DELAY)
+
+        if response is None and _BLOCK.remaining:
+            # HTTP 403/429: further attempts would be refused as well.
+            return False, True, next_delay
 
         if not isinstance(response, dict):
             _LOGGER.error(
@@ -981,7 +1094,10 @@ class OctopusEnergyIT:
             require_auth=False,
             retry_on_token_error=False,
         )
-        token_data = ((response or {}).get("data") or {}).get("obtainKrakenToken")
+        if response is None:
+            # No answer from the API: the refresh token may still be good.
+            return False
+        token_data = (response.get("data") or {}).get("obtainKrakenToken")
         if isinstance(response, dict) and not response.get("errors"):
             if self._store_token_data(token_data):
                 _LOGGER.debug("Access token renewed with the refresh token")
@@ -1008,6 +1124,15 @@ class OctopusEnergyIT:
             if self._token_manager.is_valid:
                 _LOGGER.debug("Token still valid after lock, skipping login")
                 return True
+
+            if _BLOCK.remaining:
+                _LOGGER.warning(
+                    "Login not attempted: the API answered HTTP %s, next "
+                    "attempt in %ds",
+                    _BLOCK.status,
+                    _BLOCK.remaining,
+                )
+                return False
 
             if await self._refresh_access_token():
                 self.auth_failed = False

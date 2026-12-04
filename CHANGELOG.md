@@ -9,6 +9,9 @@
 - Hourly power factor statistic `octopus_energy_it:<account>_power_factor` (mean, no unit): each reading interval's power factor is written at the hours the reading covers, not when it reached the API, so other integrations can apply it to past energy. It is recomputed from recorder history at startup and whenever a new utility reading arrives; the PF sensor exposes the ID as the `statistic_id` attribute.
 
 ### Fixed
+- When the Octopus API refuses requests with HTTP 403 or 429, the integration no longer retries the login five times every 71 seconds. It stops at the first refusal and pauses all requests for 5 minutes, doubling up to 60 minutes while the refusals continue. After any update without data the polling interval doubles from 30 seconds up to 30 minutes and returns to 30 seconds on the first success.
+- Every non-200 answer of the API is logged with its status, response headers and the start of its body, so a block by the CDN/WAF can be told apart from an API error.
+- A network failure while renewing the access token no longer discards the refresh token.
 - Retroactive power factor values are skipped for reading intervals where house-sensor samples cover less than 90% of the time, instead of overstating PF from undercounted apparent energy.
 - The historical importer is the sole writer of external energy statistics, preventing cached recent sensor readings from undoing fresh GraphQL corrections. Complete download ranges are reconciled only after all pages arrive; failed or partial requests do not advance the saved completion point.
 - Reconcile downloaded historical readings with recorder: delayed daily readings replace earlier estimates, revisions overwrite the covered days, and subsequent cumulative sums are adjusted without changing those later days' consumption. Skip incomplete boundary days and unchanged downloads, and document the timestamp conversion.

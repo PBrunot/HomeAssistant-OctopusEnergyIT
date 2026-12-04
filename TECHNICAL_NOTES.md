@@ -113,7 +113,7 @@ Do not duplicate this logic in `number.py` or `select.py`.
 
 The scraper in `tariff_scraper.py` (driven by the coordinator in `coordinator.py`) reads `https://octopusenergy.it/le-nostre-tariffe` every hour, extracting `__NEXT_DATA__` JSON and PLACET offers from the HTML.
 
-The retry mechanism uses `hass.async_call_later()` (a reliable one-shot timer). **Do not** modify `coordinator.update_interval` at runtime — the change has no effect on the coordinator's already-scheduled polling.
+The retry mechanism uses `hass.async_call_later()` (a reliable one-shot timer). **Do not** modify `coordinator.update_interval` from outside an update — the change has no effect on the coordinator's already-scheduled polling (the account coordinator changes it inside `_async_update_data`, see "Back-off After Failures").
 
 When scraping fails:
 1. If a cache exists, it is returned with a warning — sensors retain their previous value
@@ -134,6 +134,15 @@ if not all_accounts_data:
 ```
 
 Accounts that fail individually are logged but do not block the fetch for other accounts.
+
+### Back-off After Failures
+
+Two mechanisms keep a failing integration from hammering the API (a night of HTTP 403 answers at one login cycle every 71 s produced about 8 requests per minute, each carrying the password):
+
+- **HTTP 403/429 pause (API client).** A 403 or 429 without a GraphQL `errors` payload comes from the CDN/WAF in front of Kraken, not from the API. `_GraphQLClient` logs the status, response headers (without `Set-Cookie`) and the first 500 characters of the body for every non-200 answer, and raises `OctopusEnergyITBlockedError` for these two statuses. `_execute_graphql` does not retry it and records it in the module-level `_BLOCK`: all requests, logins included, are skipped for `BLOCK_INITIAL_DELAY` (5 min), doubling on each further refusal up to `BLOCK_MAX_DELAY` (60 min); a longer `Retry-After` wins. The first answered request clears it. The state is module-level because an entry in setup retry builds a new client on every attempt.
+- **Coordinator interval.** Each update with no data for any account doubles `update_interval` (60 s, 120 s, ... up to `UPDATE_BACKOFF_MAX`, 30 min) and never sets it shorter than the remaining 403/429 pause. The first successful update restores `UPDATE_INTERVAL`. The new value is assigned inside `_async_update_data`, so it applies to the refresh scheduled right after that update; assigning it from outside an update would not move the timer already running.
+
+A refresh-token request that gets no answer keeps the refresh token; it is dropped only when the API rejects it.
 
 ---
 

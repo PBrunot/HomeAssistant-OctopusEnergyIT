@@ -6,6 +6,7 @@ a Home Assistant installation.
 """
 
 from datetime import UTC, datetime
+import json
 import sys
 import types
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -55,6 +56,15 @@ _spec.loader.exec_module(_mod)
 OctopusEnergyIT = _mod.OctopusEnergyIT
 TokenManager = _mod.TokenManager
 _GraphQLClient = _mod._GraphQLClient
+
+
+@pytest.fixture(autouse=True)
+def _reset_block_state():
+    """This file loads its own copy of the module, with its own pause state."""
+    _mod._BLOCK.clear()
+    yield
+    _mod._BLOCK.clear()
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -433,9 +443,10 @@ class TestAuthenticate:
 
 
 class _FakeResponse:
-    def __init__(self, payload, status=200):
+    def __init__(self, payload, status=200, headers=None):
         self._payload = payload
         self.status = status
+        self.headers = headers or {}
 
     async def __aenter__(self):
         return self
@@ -448,6 +459,11 @@ class _FakeResponse:
             raise self._payload
         return self._payload
 
+    async def text(self, errors="strict"):
+        if isinstance(self._payload, Exception):
+            return "<html>not json</html>"
+        return json.dumps(self._payload)
+
     def raise_for_status(self):
         if self.status >= 400:
             raise _mod.aiohttp.ClientResponseError(status=self.status)
@@ -456,10 +472,11 @@ class _FakeResponse:
 class _FakeSession:
     """Records the POST call and returns a canned JSON payload."""
 
-    def __init__(self, payload, recorder, status=200):
+    def __init__(self, payload, recorder, status=200, headers=None):
         self._payload = payload
         self._recorder = recorder
         self._status = status
+        self._headers = headers
         self.closed_by_client = False
 
     async def __aenter__(self):
@@ -471,7 +488,7 @@ class _FakeSession:
 
     def post(self, url, json=None, headers=None, timeout=None):
         self._recorder.update(url=url, json=json, headers=headers, timeout=timeout)
-        return _FakeResponse(self._payload, self._status)
+        return _FakeResponse(self._payload, self._status, self._headers)
 
 
 class TestGraphQLClientSessionHandling:
@@ -518,6 +535,43 @@ class TestGraphQLClientSessionHandling:
 
         with pytest.raises(_mod.aiohttp.ClientResponseError):
             await client.execute_async("query { ok }")
+
+    async def test_non_200_logs_status_headers_and_body(self, caplog):
+        client = _GraphQLClient(
+            "https://api.example/graphql/",
+            session=_FakeSession(
+                ValueError("not json"),
+                {},
+                status=502,
+                headers={"X-Cache": "Error from cloudfront", "Set-Cookie": "s=1"},
+            ),
+        )
+
+        with (
+            caplog.at_level("WARNING"),
+            pytest.raises(_mod.aiohttp.ClientResponseError),
+        ):
+            await client.execute_async("query { ok }")
+
+        assert "HTTP 502" in caplog.text
+        assert "Error from cloudfront" in caplog.text
+        assert "<html>not json</html>" in caplog.text
+        assert "Set-Cookie" not in caplog.text
+
+    @pytest.mark.parametrize("status", [403, 429])
+    async def test_403_and_429_raise_blocked_error(self, status):
+        client = _GraphQLClient(
+            "https://api.example/graphql/",
+            session=_FakeSession(
+                ValueError("not json"), {}, status=status, headers={"Retry-After": "90"}
+            ),
+        )
+
+        with pytest.raises(_mod.OctopusEnergyITBlockedError) as err:
+            await client.execute_async("query { ok }")
+
+        assert err.value.status == status
+        assert err.value.retry_after == 90
 
     async def test_api_client_passes_its_session_to_graphql_client(self):
         shared = object()
@@ -574,6 +628,88 @@ class TestExecuteGraphqlTransportRetry:
 
         assert result is None
         assert mock_client.execute_async.await_count == 1
+
+
+class TestBlockedBackOff:
+    """HTTP 403/429: no retries, and a growing pause shared by all clients."""
+
+    @staticmethod
+    def _blocked_client(status=403):
+        client = MagicMock()
+        client.execute_async = AsyncMock(
+            side_effect=_mod.OctopusEnergyITBlockedError(status)
+        )
+        return client
+
+    async def test_blocked_request_is_not_retried_and_starts_the_pause(self):
+        api = _make_api()
+        api._token_manager.set_token(_VALID_TOKEN, expiry=_FUTURE_EXP)
+        client = self._blocked_client()
+
+        with (
+            patch.object(api, "_get_graphql_client", return_value=client),
+            patch.object(_mod.asyncio, "sleep", new=AsyncMock()) as sleep,
+        ):
+            assert await api._execute_graphql("query { ok }") is None
+            # Paused: the second call must not reach the network.
+            assert await api._execute_graphql("query { ok }") is None
+
+        assert client.execute_async.await_count == 1
+        sleep.assert_not_awaited()
+        assert 0 < api.blocked_for <= _mod.BLOCK_INITIAL_DELAY
+
+    async def test_pause_doubles_up_to_the_maximum(self):
+        delays = [_mod._BLOCK.record(403) for _ in range(8)]
+
+        assert delays[:3] == [
+            _mod.BLOCK_INITIAL_DELAY,
+            _mod.BLOCK_INITIAL_DELAY * 2,
+            _mod.BLOCK_INITIAL_DELAY * 4,
+        ]
+        assert delays[-1] == _mod.BLOCK_MAX_DELAY
+
+    async def test_retry_after_longer_than_the_pause_wins(self):
+        assert _mod._BLOCK.record(429, retry_after=7200) == 7200
+
+    async def test_answer_after_the_pause_clears_it(self):
+        api = _make_api()
+        api._token_manager.set_token(_VALID_TOKEN, expiry=_FUTURE_EXP)
+        _mod._BLOCK.record(403)
+        _mod._BLOCK.until = 0.0  # the pause is over
+        client = MagicMock()
+        client.execute_async = AsyncMock(return_value={"data": {"ok": 1}})
+
+        with patch.object(api, "_get_graphql_client", return_value=client):
+            assert await api._execute_graphql("query { ok }") == {"data": {"ok": 1}}
+
+        assert _mod._BLOCK.count == 0
+
+    async def test_login_stops_after_the_first_blocked_attempt(self):
+        api = _make_api()
+        client = self._blocked_client()
+
+        with (
+            patch.object(api, "_get_graphql_client", return_value=client),
+            patch.object(_mod.asyncio, "sleep", new=AsyncMock()) as sleep,
+        ):
+            assert await api.login() is False
+            # Still paused: a new login sends nothing.
+            assert await api.login() is False
+
+        assert client.execute_async.await_count == 1
+        sleep.assert_not_awaited()
+        assert api.auth_failed is False
+
+    async def test_blocked_refresh_keeps_the_refresh_token(self):
+        api = _make_api()
+        api._token_manager.set_refresh_token("refresh-1", _REFRESH_EXP)
+        client = self._blocked_client(429)
+
+        with patch.object(api, "_get_graphql_client", return_value=client):
+            assert await api.login() is False
+
+        assert client.execute_async.await_count == 1
+        assert api._token_manager.refresh_token == "refresh-1"
 
 
 class TestGraphQLClient:

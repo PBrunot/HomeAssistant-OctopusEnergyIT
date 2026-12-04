@@ -520,6 +520,19 @@ DEVICE_ID = "krakenflex-device-test-001"
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _reset_api_block_state():
+    """Clear the module-level HTTP 403/429 pause so tests stay independent."""
+    name = "custom_components.octopus_energy_it.octopus_energy_it"
+    module = sys.modules.get(name)
+    if module is not None:
+        module._BLOCK.clear()
+    yield
+    module = sys.modules.get(name)
+    if module is not None:
+        module._BLOCK.clear()
+
+
 @pytest.fixture
 def mock_hass():
     """Return a lightweight mock of homeassistant.core.HomeAssistant."""

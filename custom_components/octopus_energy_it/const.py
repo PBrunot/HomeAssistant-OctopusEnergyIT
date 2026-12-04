@@ -21,6 +21,13 @@ LOGIN_RETRIES = 5
 LOGIN_INITIAL_DELAY = 1  # seconds
 LOGIN_MAX_DELAY = 30  # seconds
 
+# Back-off. After an update with no data the coordinator doubles its interval
+# up to UPDATE_BACKOFF_MAX; after an HTTP 403/429 every request is paused,
+# starting at BLOCK_INITIAL_DELAY and doubling up to BLOCK_MAX_DELAY.
+UPDATE_BACKOFF_MAX = 30 * 60  # seconds
+BLOCK_INITIAL_DELAY = 5 * 60  # seconds
+BLOCK_MAX_DELAY = 60 * 60  # seconds
+
 # Debug options
 DEBUG_ENABLED = False
 LOG_API_RESPONSES = False  # Set to True to log full API responses

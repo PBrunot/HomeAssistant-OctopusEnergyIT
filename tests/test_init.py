@@ -37,6 +37,7 @@ DEVICE_ID = "device-1"
 def _api(**overrides):
     api = MagicMock()
     api.auth_failed = False
+    api.blocked_for = 0.0
     api.authenticate = AsyncMock()
     api.fetch_all_data = AsyncMock(return_value={"account": {"id": "1"}})
     api.fetch_accounts = AsyncMock(return_value=[{"number": ACCOUNT}])
@@ -91,6 +92,43 @@ class TestAccountCoordinator:
         api = _api(fetch_all_data=AsyncMock(return_value=None))
         with pytest.raises(UpdateFailed):
             await _coordinator(api)._async_update_data()
+
+    async def test_failed_updates_double_the_interval_up_to_the_maximum(self):
+        api = _api(fetch_all_data=AsyncMock(return_value=None))
+        coordinator = _coordinator(api)
+        seen = []
+        for _ in range(8):
+            with pytest.raises(UpdateFailed):
+                await coordinator._async_update_data()
+            seen.append(coordinator.update_interval.total_seconds())
+
+        assert seen[:3] == [
+            coord_mod.UPDATE_INTERVAL * 2,
+            coord_mod.UPDATE_INTERVAL * 4,
+            coord_mod.UPDATE_INTERVAL * 8,
+        ]
+        assert seen[-1] == coord_mod.UPDATE_BACKOFF_MAX
+
+    async def test_interval_covers_the_api_pause(self):
+        api = _api(fetch_all_data=AsyncMock(return_value=None))
+        api.blocked_for = 3599.2
+        coordinator = _coordinator(api)
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+
+        assert coordinator.update_interval.total_seconds() == 3600
+
+    async def test_successful_update_restores_the_interval(self):
+        api = _api(fetch_all_data=AsyncMock(return_value=None))
+        coordinator = _coordinator(api)
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+
+        api.fetch_all_data = AsyncMock(return_value={"account": {"id": "1"}})
+        with patch.object(coord_mod, "process_api_data", new=_processed(None)):
+            await coordinator._async_update_data()
+
+        assert coordinator.update_interval.total_seconds() == coord_mod.UPDATE_INTERVAL
 
     async def test_rejected_credentials_raise_auth_failed(self):
         api = _api(fetch_all_data=AsyncMock(return_value=None))

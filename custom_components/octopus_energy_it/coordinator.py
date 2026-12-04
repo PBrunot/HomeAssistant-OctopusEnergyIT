@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
+import math
 from typing import Any
 
 import aiohttp
@@ -14,7 +15,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DOMAIN, UPDATE_INTERVAL
+from .const import DOMAIN, UPDATE_BACKOFF_MAX, UPDATE_INTERVAL
 from .data_processor import process_api_data
 from .history import HistorySync
 from .octopus_energy_it import OctopusEnergyIT
@@ -117,6 +118,34 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
         self.public_products_coordinator = public_products_coordinator
         self.statistics = StatisticsImporter(hass)
         self.history = HistorySync(hass, entry.entry_id, api, self.statistics)
+        self._failed_updates = 0
+
+    def _back_off(self) -> None:
+        """Double the polling interval after an update that returned no data.
+
+        The interval set here applies to the refresh scheduled right after
+        this update. It is at least as long as the pause the API client
+        observes after an HTTP 403/429.
+        """
+        self._failed_updates += 1
+        delay = min(
+            UPDATE_INTERVAL * 2 ** min(self._failed_updates, 10), UPDATE_BACKOFF_MAX
+        )
+        delay = max(delay, math.ceil(self.api.blocked_for))
+        self.update_interval = timedelta(seconds=delay)
+        _LOGGER.warning(
+            "No data from the Octopus API (%s failed updates in a row); "
+            "next update in %ds",
+            self._failed_updates,
+            delay,
+        )
+
+    def _reset_back_off(self) -> None:
+        """Return to the normal polling interval after a successful update."""
+        if self._failed_updates:
+            _LOGGER.info("Octopus API data is back; normal polling resumed")
+            self._failed_updates = 0
+            self.update_interval = timedelta(seconds=UPDATE_INTERVAL)
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data for all accounts; failing accounts are skipped."""
@@ -162,9 +191,11 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
                 translation_domain=DOMAIN, translation_key="invalid_auth"
             )
         if not all_accounts_data:
+            self._back_off()
             raise UpdateFailed(
                 translation_domain=DOMAIN, translation_key="update_failed"
             )
+        self._reset_back_off()
         return all_accounts_data
 
 
