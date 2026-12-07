@@ -43,6 +43,7 @@ from homeassistant.components.recorder.models import (
 )
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
+    get_last_statistics,
     statistics_during_period,
 )
 from homeassistant.core import HomeAssistant
@@ -354,6 +355,22 @@ class StatisticsImporter:
         """Remember unchanged downloads to avoid recorder work on every poll."""
         self._hass = hass
         self._downloads: dict[str, tuple[Any, ...]] = {}
+        self._cursors: dict[str, Cursor] = {}
+
+    async def _cursor(self, stat_id: str) -> Cursor:
+        """Return where a charging series ends, read from the recorder once."""
+        if (cursor := self._cursors.get(stat_id)) is not None:
+            return cursor
+        last = await get_instance(self._hass).async_add_executor_job(
+            get_last_statistics, self._hass, 1, stat_id, True, {"sum"}
+        )
+        rows = (last or {}).get(stat_id) or []
+        cursor = Cursor()
+        if rows:
+            row = rows[0]
+            cursor = Cursor(dt_util.utc_from_timestamp(row["start"]), row["sum"] or 0.0)
+        self._cursors[stat_id] = cursor
+        return cursor
 
     async def async_import(
         self,
@@ -420,27 +437,26 @@ class StatisticsImporter:
                 if row.get("sum") is not None
             ],
         )
-        return self._write(
+        written = self._write(
             stat_id,
             _NAMES[kind].format(account=account_number),
             rows,
-            cursor,
             unit=unit,
             unit_class=unit_class,
         )
+        self._downloads[stat_id] = fingerprint
+        return written
 
     def _write(
         self,
         stat_id: str,
         name: str,
         rows: list[dict[str, Any]],
-        cursor: Cursor,
         *,
         unit: str,
         unit_class: str | None,
     ) -> int:
         if not rows:
-            self._downloads[stat_id] = fingerprint
             return 0
         metadata = StatisticMetaData(
             mean_type=StatisticMeanType.NONE,
@@ -454,7 +470,6 @@ class StatisticsImporter:
         async_add_external_statistics(
             self._hass, metadata, [StatisticData(**row) for row in rows]
         )
-        self._downloads[stat_id] = fingerprint
         _LOGGER.debug("Imported %d rows into %s", len(rows), stat_id)
         return len(rows)
 
@@ -524,14 +539,14 @@ class StatisticsImporter:
             rows, cursor = hourly_rows(
                 session_hours(sessions, session_type, cursor.start), cursor
             )
-            self._write(
+            if self._write(
                 stat_id,
                 _NAMES[kind].format(account=label),
                 rows,
-                cursor,
                 unit="kWh",
                 unit_class="energy",
-            )
+            ):
+                self._cursors[stat_id] = cursor
 
         if price is None or discount <= 0:
             return
@@ -542,14 +557,14 @@ class StatisticsImporter:
             cursor,
             multiplier=price * discount,
         )
-        self._write(
+        if self._write(
             stat_id,
             _NAMES[SMART_CHARGING_SAVING].format(account=label),
             rows,
-            cursor,
             unit=self._hass.config.currency,
             unit_class=None,
-        )
+        ):
+            self._cursors[stat_id] = cursor
 
     async def async_import_account(
         self,
@@ -593,8 +608,20 @@ class StatisticsImporter:
             written += await self.async_import(
                 account_number, GAS, gas, unit="m³", unit_class="volume"
             )
+
+        await self.async_import_account_charging(
+            account_number, account, smart_charging_discount=smart_charging_discount
+        )
         return written
 
+    async def async_import_account_charging(
+        self,
+        account_number: str,
+        account: dict[str, Any],
+        *,
+        smart_charging_discount: float = 0.0,
+    ) -> None:
+        """Import the charging statistics of every device of an account."""
         price = _flat_electricity_price(account)
         for device in account.get("devices") or []:
             if isinstance(device, dict) and device.get("id"):

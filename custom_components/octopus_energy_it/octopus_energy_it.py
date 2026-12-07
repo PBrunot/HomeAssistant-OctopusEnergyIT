@@ -938,8 +938,6 @@ class OctopusEnergyIT:
             except OctopusEnergyITBlockedError as exc:
                 # No retry: more requests only keep a rate-based block alive.
                 delay = _BLOCK.record(exc.status, exc.retry_after)
-                self._last_http_error = exc.status
-                self._login_blocked_until = time.monotonic() + LOGIN_BLOCKED_COOLDOWN
                 _LOGGER.error(
                     "The Octopus API refused the request with HTTP %s (refusal "
                     "%s in a row); all requests are paused for %ds",
@@ -947,21 +945,13 @@ class OctopusEnergyIT:
                     _BLOCK.count,
                     delay,
                 )
+                return None
             except aiohttp.ClientResponseError as exc:
                 if _is_http_refusal(exc.status):
-                    # A refusal is not a network blip: retrying would only be refused again.
+                    # Another plain 4xx is not a network blip either: retrying
+                    # at once would only be refused again.
                     self._last_http_error = exc.status
-                    self._login_blocked_until = time.monotonic() + LOGIN_BLOCKED_COOLDOWN
-                    if exc.status in BLOCKED_STATUSES:
-                        delay = _BLOCK.record(exc.status)
-                        _LOGGER.error(
-                            "The Octopus API refused the request with HTTP %s; "
-                            "all requests are paused for %ds",
-                            exc.status,
-                            delay,
-                        )
-                    else:
-                        _LOGGER.error("GraphQL request refused: HTTP %s", exc.status)
+                    _LOGGER.error("GraphQL request refused: HTTP %s", exc.status)
                     return None
                 if attempt < TRANSPORT_ATTEMPTS:
                     await asyncio.sleep(TRANSPORT_RETRY_DELAY)

@@ -193,7 +193,8 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
                 self.hass, processed[account_number].get("devices")
             )
             try:
-                await self.statistics.async_import_account(
+                # Charging only: reading statistics are written by HistorySync.
+                await self.statistics.async_import_account_charging(
                     account_number,
                     processed[account_number],
                     smart_charging_discount=self.smart_charging_discount / 100,
@@ -201,7 +202,8 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
             except Exception:
                 # Statistics are a best-effort extra: never fail the update.
                 _LOGGER.exception(
-                    "Failed to import statistics for account %s", account_number
+                    "Failed to import charging statistics for account %s",
+                    account_number,
                 )
         try:
             await self.history.async_refresh(all_accounts_data)

@@ -169,6 +169,7 @@ class TestAccountCoordinator:
             status=lambda _account: {"electricity": {"state": "initial_download"}},
         )
         coordinator.statistics.async_import_account = AsyncMock()
+        coordinator.statistics.async_import_account_charging = AsyncMock()
         with patch.object(coord_mod, "process_api_data", new=_processed(None)):
             data = await coordinator._async_update_data()
         assert set(coordinator.history.async_refresh.await_args.args[0]) == {
@@ -178,6 +179,8 @@ class TestAccountCoordinator:
         assert data["A-1"]["history_sync"]["electricity"]["state"] == "initial_download"
         # Cached recent sensor readings are not a competing statistics writer.
         coordinator.statistics.async_import_account.assert_not_awaited()
+        # Charging statistics have no history sync: the coordinator writes them.
+        assert coordinator.statistics.async_import_account_charging.await_count == 2
 
     async def test_public_products_refreshed_when_empty(self):
         api = _api()
