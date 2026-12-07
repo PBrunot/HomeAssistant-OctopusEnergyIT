@@ -5,7 +5,7 @@
 ### API References
 
 - Official documentation: [Octopus Energy Italy developer portal](https://developer.oeit-kraken.energy/)
-- GraphQL endpoint: `https://api.oeit-kraken.energy/v1/graphql/` — accessed via a small in-tree `aiohttp`-based client (`_GraphQLClient` in `octopus_energy_it.py`); the integration declares no external `requirements` in `manifest.json`. The client reuses Home Assistant's shared `aiohttp` session, applies a 30 s timeout and retries once on transport errors
+- GraphQL endpoint: `https://api.oeit-kraken.energy/v1/graphql/` — accessed via a small in-tree `aiohttp`-based client (`_GraphQLClient` in `octopus_energy_it.py`); the integration declares no external `requirements` in `manifest.json`. Each config entry gets a dedicated `aiohttp` session, created in `async_setup_entry` with `async_create_clientsession(hass, cookie_jar=aiohttp.DummyCookieJar())`: Home Assistant's shared session kept Kraken's AWS load-balancer stickiness cookies (`AWSALB`, `AWSALBTG`), which pinned the client to one backend and caused 403s until a restart. The public-tariffs coordinator still scrapes the website with the shared session. The client applies a 30 s timeout and retries once on transport errors; a plain HTTP 4xx other than 429 is not retried, and a refused login waits `LOGIN_BLOCKED_COOLDOWN` (5 minutes) before the next attempt
 - Schema: `tests/fixtures/oeit_graphql_schema.json` (refresh with `uv run --with graphql-core scripts/update-graphql-schema`). `tests/test_graphql_schema.py` validates every query and mutation against it and fails on deprecated fields, except those listed in `_ALLOWED_DEPRECATED`. Kraken hides `email`/`password` of `ObtainJSONWebTokenInput` from introspection, although the API accepts them
 
 ### Key Files
@@ -83,6 +83,10 @@ The `TokenManager` class in `octopus_energy_it.py` handles the full token lifecy
 - Fallback to a fixed 50-minute interval if the token is not a decodable JWT
 - Tokens are stored **in memory only** — never persisted to disk or config entry
 - Never call `_get_graphql_client()` directly from platform code — always use the public API methods (e.g. `api.update_boost_charge()`) which handle automatic token refresh
+
+### Charging statistics
+
+`StatisticsImporter.async_import_charging` (`statistics.py`) books each device's finished sessions as hourly external statistics: smart kWh, boost kWh and, for single-rate tariffs, the estimated saving (smart kWh × energy price × discount). A session's energy is spread over the hours it lasted; a session counts as new when its last hour is after the stored cursor, and any share falling on an already stored hour moves to the next free one. The discount (%) is kept in the entry options (`CONF_SMART_CHARGING_DISCOUNT`, default 30) and set by a `number` entity; there is no update listener, so changing it does not reload the entry.
 
 ### Localization and Entities
 
@@ -250,10 +254,23 @@ The integration polls at two speeds:
 | Account, balances, tariffs, contracts | every 15 min (`ACCOUNT_REFRESH`), cached otherwise | `COMPREHENSIVE_QUERY` |
 | Electricity and gas readings | cached 30 min (`READINGS_REFRESH`) | `fetch_electricity_measurements`, `fetch_gas_meter_readings` |
 | Historical electricity/gas readings | one 50-node page per 30 s across accounts/supplies; refresh 30 days every hour (`HISTORY_REFRESH`) after initial 12 months | `HistorySync`, `fetch_readings_page` |
-| Last charging session | cached 15 min | `fetch_last_charging_session` |
+| Charging sessions (last session sensor, charging statistics) | cached 15 min: the latest `CHARGING_SESSION_RECENT` (10); the first fetch per device and run reads the whole history in pages of 50 (max 10) | `fetch_charging_sessions` |
 
 If the full query fails, the last account data is reused; if planned dispatches are rate-limited, the last plan is kept.
 
 `HistorySync` starts after Home Assistant is running to avoid waiting for recorder startup inside the integration's first refresh. It checkpoints each successful page to `.storage/octopus_energy_it.<entry_id>.history`, using HA's `Store`; this contains local meter readings and cursors, never credentials or authentication tokens. It imports only completed ranges and waits for recorder commits before marking a range complete. Restart recovery resumes saved cursors, and refreshes after an outage extend to the previous successful end date. `history_sync` in account diagnostics exposes dates and counts without supply IDs or cursor values.
 
 The recent sensor fetches remain small and cached; they are not a second statistics writer. Historical source readings are retained to anchor sparse gas readings and recompute cumulative sums. Progress is not pushed as notifications: `HistorySync.status()` feeds one diagnostic enum sensor per supply (`OctopusHistorySyncSensor`, states in `HISTORY_STATES`), with range, counts, last completion, rows written and next refresh as attributes.
+
+---
+
+## Kraken quirks
+
+- **Charging sessions**: `chargingSessions(before:, after:)` take a **DateTime**, not a cursor; page back with `before: <start of the oldest session>`. `cost` is `null` and `stateOfChargeChange` is unreliable (often `null`, sometimes negative) on Italian accounts, and smart sessions are split at the ready-by time.
+
+- **Boost end time**: `updateBoostCharge` refuses an `endTime` that is not on :00 or :30, so `round_up_to_half_hour` rounds it up (`octopus_energy_it.py`).
+- **Rate-limited dispatches**: past 5 `flexPlannedDispatches` requests per minute Kraken answers `KT-CT-1199`; the integration caps itself at 4/min and keeps the last plan (see "Polling and API budget").
+
+## Dev stack
+
+`scripts/dev-bootstrap` sets the core config to IT / it / Europe/Rome / EUR. Without it entity names come out in English and HA raises a country repair.

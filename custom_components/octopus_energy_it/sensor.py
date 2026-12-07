@@ -502,7 +502,7 @@ class OctopusElectricityPriceSensor(OctopusCoordinatorEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self.native_value is not None
+        return super().available and self.native_value is not None
 
 
 class OctopusElectricityPriceF2Sensor(OctopusElectricityPriceSensor):
@@ -1236,7 +1236,7 @@ class OctopusElectricityProductInfoSensor(OctopusCoordinatorEntity, SensorEntity
 
     @property
     def available(self) -> bool:
-        return self._current_product() is not None
+        return super().available and self._current_product() is not None
 
 
 class OctopusLedgerBalanceSensor(OctopusCoordinatorEntity, SensorEntity):
@@ -1573,7 +1573,7 @@ class OctopusGasProductInfoSensor(OctopusCoordinatorEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self._current_product() is not None
+        return super().available and self._current_product() is not None
 
 
 class OctopusGasStandingChargeSensor(OctopusCoordinatorEntity, SensorEntity):
@@ -1664,7 +1664,6 @@ class OctopusEVChargeStatusSensor(OctopusCoordinatorEntity, SensorEntity):
             "status_current_state": "Unknown",
             "status_normalized": "unknown",
             "status_raw": None,
-            "status_connection_state": None,
             "status_is_suspended": False,
             "preferences_mode": None,
             "preferences_unit": None,
@@ -1696,7 +1695,6 @@ class OctopusEVChargeStatusSensor(OctopusCoordinatorEntity, SensorEntity):
 
         status = device.get("status", {})
         current_state = status.get("currentState", "")
-        current = status.get("current", "")
         is_suspended = status.get("isSuspended", False)
         boost_charge_active, boost_charge_available = boost_flags(device)
 
@@ -1709,7 +1707,6 @@ class OctopusEVChargeStatusSensor(OctopusCoordinatorEntity, SensorEntity):
             "status_current_state": current_state,
             "status_normalized": _normalize_ev_status(current_state),
             "status_raw": current_state or None,
-            "status_connection_state": current,
             "status_is_suspended": is_suspended,
             "preferences_mode": preferences.get("mode"),
             "preferences_unit": preferences.get("unit"),
@@ -1988,6 +1985,7 @@ class OctopusPublicTariffSensor(OctopusPublicProductsEntity, SensorEntity):
         self._attr_icon = icon
         self._attr_native_unit_of_measurement = unit
         slug = _slugify_product_name(product_name, product_code.lower())
+        self._slug = slug
         self._attr_unique_id = f"octopus_{device_identifier}_{slug}"
 
     def _parse_decimal(self, value: Any) -> Decimal | None:
@@ -2003,9 +2001,21 @@ class OctopusPublicTariffSensor(OctopusPublicProductsEntity, SensorEntity):
     def _raw_product(self) -> dict[str, Any] | None:
         if not self.coordinator:
             return None
-        available = (self.coordinator.data or {}).get(self._source) or []
+        available = [
+            product
+            for product in (self.coordinator.data or {}).get(self._source) or []
+            if isinstance(product, dict)
+        ]
         for product in available:
-            if isinstance(product, dict) and product.get("code") == self._product_code:
+            if product.get("code") == self._product_code:
+                return product
+        # The code carries a version (e.g. ``...OCTOFIXv188``) that changes
+        # whenever Octopus republishes the product with a new price: fall back
+        # to the product name, which the unique_id is built from.
+        for product in available:
+            name = product.get("fullName") or product.get("displayName")
+            code = str(product.get("code") or "")
+            if _slugify_product_name(name, code.lower()) == self._slug:
                 return product
         return None
 
@@ -2057,7 +2067,7 @@ class OctopusPublicTariffSensor(OctopusPublicProductsEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self._formatted_product() is not None
+        return super().available and self._formatted_product() is not None
 
 
 class OctopusLastChargingSessionSensor(OctopusCoordinatorEntity, SensorEntity):

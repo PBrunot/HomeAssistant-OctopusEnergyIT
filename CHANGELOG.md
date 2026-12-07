@@ -25,9 +25,27 @@
 - Every imported energy and cost statistic keeps a day's consumption on its local-midnight row: all other hourly rows of that day are rewritten with zero change, across the whole recorded history. This removes the 24 hourly bars left by the reverted hourly-spread build on the next refresh, with no manual cleanup. The last downloaded day's later rows are no longer counted twice when subsequent sums are adjusted.
 - Allow HACS to download this fork directly from source, including `main`, instead of requiring a release ZIP asset.
 
-## [1.3.0b1] - 2026-11-06
+## [1.4.0b1] - 2026-11-27
 
-> Beta: install it from HACS with "Show beta versions" enabled. Feedback welcome in the issues before the final 1.3.0.
+> Beta: install it from HACS with "Show beta versions" enabled. Feedback welcome in the issues before the final 1.4.0.
+
+> Before upgrading: this release requires **Home Assistant 2025.11.0** or later, and removes the `status_connection_state` attribute of the EV charging status sensor (see "Removed").
+
+### Added
+- Charging session history as energy statistics (#36): for each EV or charger, the kWh of smart charges and of "Ricarica adesso" (boost) charges are imported as external statistics, spread over the hours each session lasted, from the day the device was linked. They match the app's *Analisi di ricarica* screen and can be shown with a *Statistics graph* card. See the README section "Statistiche per la Dashboard Energia".
+- Estimated Intelligent Octopus saving statistic: smart kWh × the current energy price × the discount, for single-rate tariffs. The discount is not in the Kraken API, so a new **Intelligent Octopus discount** number entity (default 30 %, created only for accounts with an EV or charger) sets it; a change applies to the saving booked from then on. It is an estimate: Octopus applies the discount to the energy component only and bills the lower of the device and meter kWh.
+
+### Changed
+- Minimum Home Assistant version raised to 2025.11.0 (was 2025.4.0): the energy statistics import added in 1.3.0 uses the `unit_class` statistics metadata field, which exists only from Home Assistant 2025.11.
+- Charging sessions: the latest 10 are read every 15 minutes (was only the last one), and the whole history once per device after each Home Assistant start, to fill the new statistics.
+- Migrated off Kraken API fields deprecated in November 2026: the device lifecycle status `status.current` (removal from 2027-05-17) and the ledger `balance` (removal from 2027-12-01, now read from `balanceDetails`). Without this, the main data query would start failing once Kraken removes them. Balances and boost availability are unchanged.
+
+### Removed
+- The `status_connection_state` attribute of the EV charging status sensor: it carried the deprecated device lifecycle status (`LIVE`, `ONBOARDING`…). Use `status_current_state`, which is more detailed, and update any template or automation that read it.
+
+## [1.3.0] - 2026-11-26
+
+> Upgrading from the 1.3.0b1 beta: this release also fixes the beta's `403 Forbidden` errors that lasted until Home Assistant was restarted (the shared HTTP session kept the load-balancer cookies Kraken sets, pinning the integration to one backend).
 
 ### Added
 - Energy dashboard statistics with the real reading dates: electricity consumption (kWh), electricity cost (EUR, single-rate tariffs only) and gas consumption (m³) are imported as external statistics, booked on the day the energy was used instead of the day Home Assistant polled the API. See the README section "Statistiche per la Dashboard Energia". (Fixes #19, #21; based on the idea in #20, thanks @riccardorossi92)
@@ -58,7 +76,10 @@
 - When Kraken rate-limits the planned dispatches (at most 5 requests a minute), the last known plan is kept instead of briefly reporting that no charge is planned.
 - With more than one Octopus login configured, the `octopus_energy_it.set_device_preferences` action only reached the devices of the last login loaded. The action is now registered once and finds the device in any loaded entry; errors (unknown device, time outside 04:00–17:00, rejected update) are reported with translated messages.
 - The integration could not be added: the config flow failed with `No module named 'python_graphql_client'` when Home Assistant was unable to install the external `python-graphql-client` package. That abandoned dependency (last released in 2021) has been removed entirely and replaced with a small in-tree GraphQL client built on `aiohttp`, which ships with Home Assistant core and therefore can never fail to install. `manifest.json` now declares no external `requirements`. (Fixes #23, #27; thanks @frabert)
-- Intermittent `Timeout while contacting DNS servers` errors and failed update cycles. The GraphQL client now reuses Home Assistant's shared HTTP session instead of opening a new connection (with a fresh DNS lookup and TLS handshake) for every request, applies a 30-second timeout per request, and retries once after a transient network error before failing the update. (Fixes #22, #25)
+- Intermittent `Timeout while contacting DNS servers` errors and failed update cycles. The GraphQL client now keeps one HTTP session per entry (without cookies, as the API is token-based) instead of opening a new connection (with a fresh DNS lookup and TLS handshake) for every request, applies a 30-second timeout per request, and retries once after a transient network error before failing the update. (Fixes #22, #25)
+- Public tariff sensors became unavailable until a restart whenever Octopus republished a product with a new price: the product code carries a version (for example `...OCTOFIXv188`) and the sensor only looked for the code it was created with. It now follows the new version of the same product.
+- When the API refused the connection, the integration retried the login 5 times at every 30-second update (thousands of logins in a few hours). A login refused with a plain HTTP error (for example `403`) is no longer retried at once: the next attempt comes after 5 minutes. A refused refresh token is kept instead of being discarded.
+- During an outage the electricity price, the current tariff sensors and the last charging session kept showing their last value as if it were current. They now become unavailable when an update fails, like the other account sensors.
 
 ## [1.2.5] - 2026-06-26
 

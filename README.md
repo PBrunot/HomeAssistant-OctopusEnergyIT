@@ -36,7 +36,7 @@ Per saperne di più sui miei progetti vai su [https://samuele.bistoletti.me/](ht
 ## Prerequisiti
 
 - Account cliente Octopus Energy Italy con accesso al portale clienti.
-- Home Assistant 2025.4.0 o successivo.
+- Home Assistant 2025.11.0 o successivo.
 - Facoltativo: attivare il debug in `configuration.yaml` per indagare eventuali problemi API.
 
 ```yaml
@@ -124,7 +124,7 @@ Nota: `electricity_last_reading` è la lettura cumulativa del contatore, mentre 
 
 | Entità | Unità | Attributi extra |
 | --- | --- | --- |
-| `sensor.octopus_<account>_ev_charge_status` | testo | `account_number`, `device_id`, `device_name`, `device_model`, `battery_capacity_kwh`, `status_current_state`, `status_connection_state`, `status_is_suspended`, `preferences_mode`, `preferences_unit`, `preferences_target_type`, `allow_grid_export`, `schedules`, `target_day_of_week`, `target_time`, `target_percentage`, `boost_active`, `boost_available`, `last_synced_at` |
+| `sensor.octopus_<account>_ev_charge_status` | testo | `account_number`, `device_id`, `device_name`, `device_model`, `battery_capacity_kwh`, `status_current_state`, `status_is_suspended`, `preferences_mode`, `preferences_unit`, `preferences_target_type`, `allow_grid_export`, `schedules`, `target_day_of_week`, `target_time`, `target_percentage`, `boost_active`, `boost_available`, `last_synced_at` |
 | `sensor.octopus_<account>_ev_next_dispatch_start` | timestamp | `end`, `energy_kwh`, `type` — orario di inizio della prossima finestra di carica pianificata |
 | `sensor.octopus_<account>_ev_next_dispatch_end` | timestamp | `start`, `energy_kwh`, `type` — orario di fine della prossima finestra di carica pianificata |
 | `sensor.octopus_<account>_ev_planned_dispatches` | numero | `dispatches` (lista completa), `current_start`, `current_end` — conteggio delle finestre future; espone anche la finestra attiva corrente |
@@ -153,6 +153,7 @@ I prezzi vengono aggiornati ogni ora. Se il sito delle tariffe non risponde, il 
 ### Number
 
 - `number.octopus_<account>_<device_id>_charge_target` – imposta il target di ricarica SmartFlex (10–100%, passi da 1). L'aggiornamento viene propagato al coordinatore condiviso, che mantiene coerenti sensori e controlli.
+- `number.octopus_<account>_smart_charging_discount` – sconto Intelligent Octopus (%, predefinito 30) usato per stimare il risparmio delle ricariche smart (vedi "Statistiche per la Dashboard Energia"). L'API non lo fornisce: allinealo al regolamento in vigore o alla bolletta. Creato solo se l'account ha un'auto o un caricatore.
 
 ### Select
 
@@ -190,7 +191,7 @@ Da **Impostazioni → Dispositivi e servizi → Octopus Energy Italy → ⋮ →
 - Stato di auto e caricatore e ricariche pianificate: ogni **30 secondi**.
 - Account, saldi, tariffe e contratti: ogni **15 minuti**.
 - Letture del contatore luce e gas: ogni **30 minuti** (Octopus le pubblica una volta al giorno o al mese).
-- Ultima sessione di ricarica: ogni **15 minuti**.
+- Sessioni di ricarica: ogni **15 minuti** (le ultime 10); al primo avvio viene letto tutto lo storico disponibile.
 
 Octopus limita le richieste per utente, e i limiti sono condivisi con l'app Octopus: per questo l'intervallo non è configurabile. Per un aggiornamento immediato usa l'azione `homeassistant.update_entity` su un'entità dell'integrazione. Il consumo dei limiti è visibile nella diagnostica.
 
@@ -203,6 +204,9 @@ Le letture del contatore arrivano all'API con qualche giorno di ritardo, quindi 
 | `octopus_energy_it:<account>_electricity_consumption` | kWh | Consumo elettrico attribuito ai giorni delle letture; ripartizione stimata se mancano letture giornaliere |
 | `octopus_energy_it:<account>_electricity_cost` | EUR | Consumo × prezzo attuale; solo per tariffe monorarie (con le letture giornaliere non si può ripartire il consumo per fascia F1/F2/F3) |
 | `octopus_energy_it:<account>_gas_consumption` | m³ | Consumo gas tra due letture, ripartito sui giorni dell'intervallo come stima |
+| `octopus_energy_it:<account>_<dispositivo>_smart_charging` | kWh | Energia delle ricariche smart di un'auto o caricatore, distribuita sulle ore della sessione |
+| `octopus_energy_it:<account>_<dispositivo>_boost_charging` | kWh | Energia delle ricariche "Ricarica adesso" (boost), a prezzo pieno |
+| `octopus_energy_it:<account>_<dispositivo>_smart_charging_saving` | EUR | Risparmio **stimato**: kWh smart × prezzo attuale × sconto Intelligent Octopus; solo per tariffe monorarie |
 
 Per usarle: **Impostazioni → Dashboard → Energia**, aggiungi la statistica *Octopus … electricity consumption* come consumo dalla rete (e, se vuoi, *… electricity cost* come costo), e *Octopus … gas consumption* per il gas. Quando GraphQL restituisce nuove letture o rettifiche, i giorni interamente coperti dalla risposta vengono ricalcolati e le statistiche esterne esistenti vengono sovrascritte. Se cambia un totale, vengono adeguate anche le somme cumulative successive, preservando il consumo di quei giorni. Una risposta identica non produce nuove scritture. I giorni parzialmente coperti ai margini della risposta non sostituiscono totali giornalieri completi.
 
@@ -221,6 +225,8 @@ Successivamente, ogni **ora** viene richiesto nuovamente un intervallo mobile di
 I sensori dell'ultima lettura continuano a usare una piccola finestra recente (10 misurazioni elettriche / 5 letture gas); questa finestra non limita più il recupero storico e non scrive statistiche in concorrenza con l'importatore storico.
 
 Il costo è una **stima al prezzo attuale**, non una ricostruzione della bolletta o delle tariffe storiche. Le correzioni riguardano le statistiche esterne dell'integrazione, non lo storico del vecchio sensore o di un helper Utility Meter. Sostituisci la vecchia sorgente nella Dashboard Energia senza aggiungere entrambe, per evitare doppi conteggi.
+
+Le statistiche di ricarica riportano gli stessi dati della schermata *Analisi di ricarica* dell'app Octopus, a partire dal giorno in cui il dispositivo è stato collegato. Si possono mostrare con la card *Grafico statistiche*. Il risparmio è una stima: Octopus applica lo sconto in bolletta solo alla componente materia prima delle ricariche programmate dall'app e conteggia il minimo tra i kWh misurati dal dispositivo e quelli del contatore. L'API non fornisce né il costo delle sessioni né il risparmio. Cambiare lo sconto modifica solo il risparmio calcolato da quel momento in poi.
 
 ## Sviluppo locale
 

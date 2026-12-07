@@ -15,7 +15,13 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DOMAIN, UPDATE_BACKOFF_MAX, UPDATE_INTERVAL
+from .const import (
+    CONF_SMART_CHARGING_DISCOUNT,
+    DEFAULT_SMART_CHARGING_DISCOUNT,
+    DOMAIN,
+    UPDATE_BACKOFF_MAX,
+    UPDATE_INTERVAL,
+)
 from .data_processor import process_api_data
 from .history import HistorySync
 from .octopus_energy_it import OctopusEnergyIT
@@ -147,6 +153,14 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
             self._failed_updates = 0
             self.update_interval = timedelta(seconds=UPDATE_INTERVAL)
 
+    @property
+    def smart_charging_discount(self) -> float:
+        """Return the Intelligent Octopus discount in % from the entry options."""
+        options = self.config_entry.options if self.config_entry else {}
+        return float(
+            options.get(CONF_SMART_CHARGING_DISCOUNT, DEFAULT_SMART_CHARGING_DISCOUNT)
+        )
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data for all accounts; failing accounts are skipped."""
         if self.public_products_coordinator.data is None:
@@ -178,6 +192,17 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
             update_device_reauth_issues(
                 self.hass, processed[account_number].get("devices")
             )
+            try:
+                await self.statistics.async_import_account(
+                    account_number,
+                    processed[account_number],
+                    smart_charging_discount=self.smart_charging_discount / 100,
+                )
+            except Exception:
+                # Statistics are a best-effort extra: never fail the update.
+                _LOGGER.exception(
+                    "Failed to import statistics for account %s", account_number
+                )
         try:
             await self.history.async_refresh(all_accounts_data)
         except Exception:

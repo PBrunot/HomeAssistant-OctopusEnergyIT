@@ -708,6 +708,34 @@ class TestBlockedBackOff:
         with patch.object(api, "_get_graphql_client", return_value=client):
             assert await api.login() is False
 
+        assert api._token_manager.refresh_token == "refresh-1"
+
+
+class TestHttpRefusal:
+    """A plain HTTP refusal is not retried."""
+
+    @staticmethod
+    def _refusing_client(status=403):
+        client = MagicMock()
+        client.execute_async = AsyncMock(
+            side_effect=_mod.aiohttp.ClientResponseError(status=status)
+        )
+        return client
+
+    async def test_refused_request_is_not_retried(self):
+        api = _make_api()
+        api._token_manager.set_token(_VALID_TOKEN, expiry=_FUTURE_EXP)
+        client = self._refusing_client()
+
+        with patch.object(api, "_get_graphql_client", return_value=client):
+            assert await api._execute_graphql("query { ok }") is None
+
+        assert client.execute_async.await_count == 1
+        assert api._last_http_error == 403
+
+        with patch.object(api, "_get_graphql_client", return_value=client):
+            assert await api.login() is False
+
         assert client.execute_async.await_count == 1
         assert api._token_manager.refresh_token == "refresh-1"
 
@@ -1112,7 +1140,12 @@ class TestFetchAllData:
             "data": {
                 "account": {
                     "id": "acc-001",
-                    "ledgers": [{"balance": 1000, "ledgerType": "ELECTRICITY_LEDGER"}],
+                    "ledgers": [
+                        {
+                            "balanceDetails": {"amountAsMinorUnits": 1000},
+                            "ledgerType": "ELECTRICITY_LEDGER",
+                        }
+                    ],
                     "properties": [],
                 },
                 "devices": devices if devices is not None else [],

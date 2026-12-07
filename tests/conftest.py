@@ -181,6 +181,11 @@ def _install_stubs() -> None:
         _aiohttp.ClientResponseError = _ClientResponseError
         _aiohttp.ClientConnectionError = _ClientConnectionError
 
+        class _DummyCookieJar:
+            """Stand-in for aiohttp's cookie jar that stores nothing."""
+
+        _aiohttp.DummyCookieJar = _DummyCookieJar
+
         class _ClientTimeout:
             def __init__(
                 self, *, total=None, connect=None, sock_read=None, sock_connect=None
@@ -358,6 +363,13 @@ def _install_stubs() -> None:
             def __init__(self, coordinator):
                 self.coordinator = coordinator
 
+            @property
+            def available(self):
+                # Mirrors CoordinatorEntity: unavailable after a failed update.
+                return (
+                    getattr(self.coordinator, "last_update_success", True) is not False
+                )
+
             async def async_update(self):
                 pass
 
@@ -433,6 +445,8 @@ def _install_stubs() -> None:
     _ac = _stub("homeassistant.helpers.aiohttp_client")
     if not hasattr(_ac, "async_get_clientsession"):
         _ac.async_get_clientsession = MagicMock(return_value=None)
+    if not hasattr(_ac, "async_create_clientsession"):
+        _ac.async_create_clientsession = MagicMock(return_value=None)
 
     _diag = _stub("homeassistant.components.diagnostics")
     if not hasattr(_diag, "async_redact_data"):
@@ -595,8 +609,14 @@ def sample_account_data():
         "account": {
             "id": "acc-001",
             "ledgers": [
-                {"balance": 4250, "ledgerType": "ELECTRICITY_LEDGER"},
-                {"balance": 900, "ledgerType": "GAS_LEDGER"},
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 4250},
+                    "ledgerType": "ELECTRICITY_LEDGER",
+                },
+                {
+                    "balanceDetails": {"amountAsMinorUnits": 900},
+                    "ledgerType": "GAS_LEDGER",
+                },
             ],
             "properties": [
                 {
@@ -778,7 +798,6 @@ def sample_account_data():
                 "integrationDeviceId": "ext-device-001",
                 "provider": "TEST_PROVIDER",
                 "status": {
-                    "current": "SMART_CONTROL_CAPABLE",
                     "currentState": "SMART_CONTROL_CAPABLE",
                     "isSuspended": False,
                 },

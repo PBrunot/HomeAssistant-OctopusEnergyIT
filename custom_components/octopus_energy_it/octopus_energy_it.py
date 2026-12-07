@@ -37,6 +37,11 @@ TRANSPORT_RETRY_DELAY = 2  # seconds
 # rate limit in front of the API): retrying at once only prolongs the block.
 BLOCKED_STATUSES = (403, 429)
 ERROR_BODY_LOG_LIMIT = 500  # characters of a non-200 body kept in the log
+
+# After the API refuses the login with a plain HTTP 4xx (not a GraphQL error),
+# do not try to log in again for this long: retrying at every 30-second update
+# only adds load while the block lasts.
+LOGIN_BLOCKED_COOLDOWN = 5 * 60  # seconds
 ELECTRICITY_LEDGER = "ELECTRICITY_LEDGER"
 
 # Global token manager to prevent redundant token requests
@@ -46,7 +51,9 @@ query ComprehensiveDataQuery($accountNumber: String!) {
   account(accountNumber: $accountNumber) {
     id
     ledgers {
-      balance
+      balanceDetails {
+        amountAsMinorUnits
+      }
       ledgerType
     }
     properties {
@@ -193,7 +200,6 @@ query ComprehensiveDataQuery($accountNumber: String!) {
   }
   devices(accountNumber: $accountNumber) {
     status {
-      current
       currentState
       isSuspended
     }
@@ -242,7 +248,6 @@ query ComprehensiveDataQuery($accountNumber: String!) {
       id
       name
       status {
-        current
         currentState
         isSuspended
       }
@@ -393,10 +398,6 @@ query {
   viewer {
     accounts {
       number
-      ledgers {
-        balance
-        ledgerType
-      }
     }
   }
 }
@@ -463,7 +464,10 @@ mutation krakenTokenRefresh($refreshToken: String!) {
 
 
 CHARGING_SESSION_FIELDS = """
-chargingSessions(last: 1) {
+chargingSessions(last: $last, before: $before) {
+  pageInfo {
+    hasPreviousPage
+  }
   edges {
     node {
       start
@@ -488,8 +492,10 @@ chargingSessions(last: 1) {
 }
 """
 
-LAST_CHARGING_SESSION_QUERY = f"""
-query LastChargingSession($accountNumber: String!, $deviceId: String!) {{
+CHARGING_SESSIONS_QUERY = f"""
+query ChargingSessions(
+  $accountNumber: String!, $deviceId: String!, $last: Int!, $before: DateTime
+) {{
   devices(accountNumber: $accountNumber, deviceId: $deviceId) {{
     id
     ... on SmartFlexChargePoint {{
@@ -507,6 +513,14 @@ READINGS_REFRESH = 30 * 60  # seconds
 
 # Charging sessions change rarely: refresh them at most this often.
 CHARGING_SESSION_REFRESH = 15 * 60  # seconds
+# Sessions requested on each refresh; a session lasts hours, so a handful is
+# enough between two refreshes 15 minutes apart.
+CHARGING_SESSION_RECENT = 10
+# Once per device and Home Assistant run, the whole history is read in pages
+# (``before`` is a DateTime, not a cursor), so the statistics can be backfilled
+# after a first install or a long downtime.
+CHARGING_SESSION_PAGE = 50
+CHARGING_SESSION_MAX_PAGES = 10
 
 SUBMIT_GAS_SELF_READING_MUTATION = """
 mutation SubmitGasSelfReading($input: SubmitGasSelfReadingInput!) {
@@ -716,6 +730,11 @@ class TokenManager:
         self._refresh_expiry = None
 
 
+def _is_http_refusal(status: int | None) -> bool:
+    """Return True for a 4xx status other than 429 (too many requests)."""
+    return status is not None and 400 <= status < 500 and status != 429
+
+
 class _GraphQLClient:
     """Minimal async GraphQL client backed by aiohttp.
 
@@ -736,7 +755,7 @@ class _GraphQLClient:
     ) -> None:
         """Store the GraphQL *endpoint*, default *headers* and HTTP *session*.
 
-        Pass Home Assistant's shared session (``async_get_clientsession``):
+        Pass a long-lived session (the integration creates one per entry):
         opening a new session per request re-resolves DNS and re-does the TLS
         handshake every time, which caused the intermittent "Timeout while
         contacting DNS servers" failures (issue #22). Without a session a
@@ -832,8 +851,8 @@ class OctopusEnergyIT:
         Args:
             email: The email address for the Octopus Energy Italy account
             password: The password for the Octopus Energy Italy account
-            session: Shared aiohttp session (Home Assistant's
-                ``async_get_clientsession``); recommended outside tests
+            session: Long-lived aiohttp session without a cookie jar;
+                recommended outside tests
 
         """
         self._email = email
@@ -853,8 +872,14 @@ class OctopusEnergyIT:
         self._dispatches_requested_at: dict[str, float] = {}
         # account_number -> (fetched_at, {"account", "products", "gas_products"})
         self._account_cache: dict[str, tuple[float, dict]] = {}
-        # device_id -> (fetched_at timestamp, last charging session or None)
-        self._charging_sessions: dict[str, tuple[float, dict | None]] = {}
+        # device_id -> (fetched_at timestamp, charging sessions, oldest first)
+        self._charging_sessions: dict[str, tuple[float, list[dict]]] = {}
+        # devices whose whole session history was read in this run
+        self._sessions_backfilled: set[str] = set()
+        # HTTP status of the last request that failed with a plain 4xx response
+        self._last_http_error: int | None = None
+        # time.monotonic() before which login() does not contact the API
+        self._login_blocked_until = 0.0
 
     @property
     def blocked_for(self) -> float:
@@ -902,6 +927,7 @@ class OctopusEnergyIT:
 
         client = self._get_graphql_client(use_auth=require_auth)
         response = None
+        self._last_http_error = None
         for attempt in range(1, TRANSPORT_ATTEMPTS + 1):
             try:
                 response = await client.execute_async(
@@ -912,6 +938,8 @@ class OctopusEnergyIT:
             except OctopusEnergyITBlockedError as exc:
                 # No retry: more requests only keep a rate-based block alive.
                 delay = _BLOCK.record(exc.status, exc.retry_after)
+                self._last_http_error = exc.status
+                self._login_blocked_until = time.monotonic() + LOGIN_BLOCKED_COOLDOWN
                 _LOGGER.error(
                     "The Octopus API refused the request with HTTP %s (refusal "
                     "%s in a row); all requests are paused for %ds",
@@ -919,6 +947,26 @@ class OctopusEnergyIT:
                     _BLOCK.count,
                     delay,
                 )
+            except aiohttp.ClientResponseError as exc:
+                if _is_http_refusal(exc.status):
+                    # A refusal is not a network blip: retrying would only be refused again.
+                    self._last_http_error = exc.status
+                    self._login_blocked_until = time.monotonic() + LOGIN_BLOCKED_COOLDOWN
+                    if exc.status in BLOCKED_STATUSES:
+                        delay = _BLOCK.record(exc.status)
+                        _LOGGER.error(
+                            "The Octopus API refused the request with HTTP %s; "
+                            "all requests are paused for %ds",
+                            exc.status,
+                            delay,
+                        )
+                    else:
+                        _LOGGER.error("GraphQL request refused: HTTP %s", exc.status)
+                    return None
+                if attempt < TRANSPORT_ATTEMPTS:
+                    await asyncio.sleep(TRANSPORT_RETRY_DELAY)
+                    continue
+                _LOGGER.error("GraphQL request failed: %s", exc)
                 return None
             except (aiohttp.ClientError, TimeoutError) as exc:
                 if attempt < TRANSPORT_ATTEMPTS:
@@ -1102,6 +1150,10 @@ class OctopusEnergyIT:
             if self._store_token_data(token_data):
                 _LOGGER.debug("Access token renewed with the refresh token")
                 return True
+        if response is None:
+            # The request itself failed, so the refresh token was not judged:
+            # keep it for the next attempt.
+            return False
         _LOGGER.debug("Refresh token rejected; falling back to a password login")
         self._token_manager.clear_refresh_token()
         return False
@@ -1134,9 +1186,16 @@ class OctopusEnergyIT:
                 )
                 return False
 
+            if time.monotonic() < self._login_blocked_until:
+                _LOGGER.debug("Login refused by the API recently; not retrying yet")
+                return False
+
+            self._last_http_error = None
             if await self._refresh_access_token():
                 self.auth_failed = False
                 return True
+            if self._refused_by_api():
+                return False
 
             self.auth_failed = False
             variables = {"email": self._email, "password": self._password}
@@ -1149,7 +1208,7 @@ class OctopusEnergyIT:
                     )
                     if success:
                         return True
-                    if abort:
+                    if abort or self._refused_by_api():
                         return False
                 except Exception as e:  # noqa: BLE001 - retried with backoff
                     _LOGGER.error("Error during login attempt %s: %s", attempt, e)
@@ -1158,6 +1217,18 @@ class OctopusEnergyIT:
 
             _LOGGER.error("All %s login attempts failed.", LOGIN_RETRIES)
             return False
+
+    def _refused_by_api(self) -> bool:
+        """Start the login cooldown if the last request got a plain HTTP 4xx."""
+        if self._last_http_error is None:
+            return False
+        _LOGGER.error(
+            "Octopus API refused the login (HTTP %s); next attempt in %s minutes",
+            self._last_http_error,
+            LOGIN_BLOCKED_COOLDOWN // 60,
+        )
+        self._login_blocked_until = time.monotonic() + LOGIN_BLOCKED_COOLDOWN
+        return True
 
     async def ensure_token(self):
         """Ensure a valid token is available, refreshing if necessary."""
@@ -1419,7 +1490,7 @@ class OctopusEnergyIT:
     async def _attach_charging_sessions(
         self, account_number: str, devices: list[dict]
     ) -> None:
-        """Add ``lastChargingSession`` to every EV / charge point device."""
+        """Add ``chargingSessions`` and ``lastChargingSession`` to EVs and chargers."""
         targets = [
             device
             for device in devices
@@ -1428,20 +1499,21 @@ class OctopusEnergyIT:
         ]
         results = await asyncio.gather(
             *[
-                self.fetch_last_charging_session(account_number, device["id"])
+                self.fetch_charging_sessions(account_number, device["id"])
                 for device in targets
             ],
             return_exceptions=True,
         )
-        for device, session in zip(targets, results, strict=True):
-            if isinstance(session, Exception):
+        for device, sessions in zip(targets, results, strict=True):
+            if isinstance(sessions, Exception):
                 _LOGGER.warning(
                     "Failed to fetch charging sessions for device %s: %s",
                     device["id"],
-                    session,
+                    sessions,
                 )
                 continue
-            device["lastChargingSession"] = session
+            device["chargingSessions"] = sessions
+            device["lastChargingSession"] = sessions[-1] if sessions else None
 
     @staticmethod
     def flatten_connection(connection):
@@ -2292,35 +2364,69 @@ class OctopusEnergyIT:
             {k: v for k, v in reading.items() if k != "raw"} for reading in readings
         ], cursor
 
-    async def fetch_last_charging_session(
+    async def fetch_charging_sessions(
         self, account_number: str, device_id: str
-    ) -> dict | None:
-        """Return the latest charging session of a device (cached for 15 minutes).
+    ) -> list[dict]:
+        """Return the charging sessions of a device, oldest first (cached 15 min).
 
-        The session is flattened to ``start``, ``end``, ``energy_kwh``,
-        ``cost``, ``currency``, ``type``, ``soc_change`` and ``soc_final``.
+        The first call for a device reads its whole history in pages; later
+        calls only the latest ``CHARGING_SESSION_RECENT`` sessions. Each session
+        is flattened by ``_flatten_charging_session``. On an error the cached
+        sessions are returned.
         """
         now = datetime.now(UTC).timestamp()
         cached = self._charging_sessions.get(device_id)
         if cached and now - cached[0] < CHARGING_SESSION_REFRESH:
             return cached[1]
 
-        response = await self._execute_graphql(
-            LAST_CHARGING_SESSION_QUERY,
-            variables={"accountNumber": account_number, "deviceId": device_id},
-        )
-        if not isinstance(response, dict) or response.get("errors"):
-            _LOGGER.debug("No charging sessions for device %s: %s", device_id, response)
-            return cached[1] if cached else None
+        backfill = device_id not in self._sessions_backfilled
+        nodes: list[dict] = []
+        before = None
+        for _page in range(CHARGING_SESSION_MAX_PAGES if backfill else 1):
+            response = await self._execute_graphql(
+                CHARGING_SESSIONS_QUERY,
+                variables={
+                    "accountNumber": account_number,
+                    "deviceId": device_id,
+                    "last": CHARGING_SESSION_PAGE
+                    if backfill
+                    else CHARGING_SESSION_RECENT,
+                    "before": before,
+                },
+            )
+            if not isinstance(response, dict) or response.get("errors"):
+                _LOGGER.debug(
+                    "No charging sessions for device %s: %s", device_id, response
+                )
+                if not nodes:
+                    return cached[1] if cached else []
+                backfill = False  # keep what was read, retry the history later
+                break
+            page, has_previous = self._session_page(response)
+            nodes = page + nodes
+            if not (backfill and has_previous and page and page[0].get("start")):
+                break
+            before = page[0]["start"]
 
-        session = None
+        if backfill:
+            self._sessions_backfilled.add(device_id)
+        sessions = [self._flatten_charging_session(node) for node in nodes]
+        self._charging_sessions[device_id] = (now, sessions)
+        return sessions
+
+    @staticmethod
+    def _session_page(response: dict) -> tuple[list[dict], bool]:
+        """Return the session nodes of a response and whether older ones exist."""
         for device in (response.get("data") or {}).get("devices") or []:
-            edges = ((device or {}).get("chargingSessions") or {}).get("edges") or []
+            connection = (device or {}).get("chargingSessions") or {}
+            edges = connection.get("edges") or []
             nodes = [edge["node"] for edge in edges if edge and edge.get("node")]
             if nodes:
-                session = self._flatten_charging_session(nodes[-1])
-        self._charging_sessions[device_id] = (now, session)
-        return session
+                has_previous = bool(
+                    (connection.get("pageInfo") or {}).get("hasPreviousPage")
+                )
+                return nodes, has_previous
+        return [], False
 
     @classmethod
     def _flatten_charging_session(cls, node: dict) -> dict:
