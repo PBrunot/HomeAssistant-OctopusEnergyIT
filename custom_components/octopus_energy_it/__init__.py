@@ -17,6 +17,7 @@ from homeassistant.helpers.aiohttp_client import (
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
+from .bill_pdf import OctopusBillPdfView
 from .const import DOMAIN
 from .coordinator import (
     PUBLIC_DEVICE_IDENTIFIER,
@@ -26,6 +27,7 @@ from .coordinator import (
     async_get_public_products_coordinator,
     async_release_public_products,
 )
+from .dispatch_history import DispatchHistory
 from .octopus_energy_it import (
     OctopusEnergyIT,
     OctopusEnergyITAuthError,
@@ -37,6 +39,7 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
+    Platform.EVENT,
     Platform.SENSOR,
     Platform.SWITCH,
     Platform.NUMBER,
@@ -47,8 +50,9 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the service actions once, independently of config entries."""
+    """Register the service actions and the bill PDF view once."""
     async_setup_services(hass)
+    hass.http.register_view(OctopusBillPdfView())
     return True
 
 
@@ -117,6 +121,7 @@ async def async_setup_entry(
     coordinator = OctopusEnergyITDataUpdateCoordinator(
         hass, entry, api, account_numbers, public_products_coordinator
     )
+    await coordinator.dispatch_history.async_load()
     await coordinator.async_config_entry_first_refresh()
 
     # A single public-tariffs device exists per Home Assistant instance.
@@ -169,3 +174,10 @@ async def async_unload_entry(
         # Another entry takes over the public-tariffs device on its next reload.
         domain_data["public_owner"] = remaining[0]
     return unload_ok
+
+
+async def async_remove_entry(
+    hass: HomeAssistant, entry: OctopusEnergyITConfigEntry
+) -> None:
+    """Delete the stored dispatch history of a removed entry."""
+    await DispatchHistory(hass, entry.entry_id).async_remove()

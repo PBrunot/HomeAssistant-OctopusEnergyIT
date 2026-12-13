@@ -4,22 +4,46 @@ Where the work stands, the next step and the operating facts no other file state
 personal data, credentials, account numbers or machine paths. "Now" is rewritten at every checkpoint (`CLAUDE.md`
 "Sessions").
 
-## Now (2026-11-30)
+## Now (2026-12-13)
 
-- **1.4.0b1** (beta) released as a GitHub pre-release; all workflows green, no open code-scanning alerts. It holds:
-  #36 (charging session history and estimated Intelligent Octopus saving as external statistics, discount number
-  entity), minimum HA 2025.11.0 (statistics `unit_class`), the migration off the Kraken fields deprecated in November
-  2026 (`status.current`, ledger `balance`; `status_connection_state` attribute removed). Running on the owner's
-  production HA too: the charging statistics fill correctly from the first linked session.
-- Known limit found in production, not yet filed: gas readings are monthly, and `period_rows` books the whole period
-  at the earlier reading's day (Sep 30 -> Oct 31 lands on Sep 30, i.e. the previous month). Fix idea: spread each
-  period over its days. The external gas series also only covers the readings the API returns (about 6 months), so
-  swapping the Energy dashboard gas source to it drops older history. Ask the owner before opening the issue.
-- Kraken deprecated the OCPP onboarding API (`ocppDetails`, `ocppConnection`, `ocppAuthentication`; removal from
-  2027-01-23): do not build on it.
-- The user who asked about the savings shown in the app was pointed to the beta and asked to compare the numbers.
-- Next step: collect beta feedback (and decide on the gas booking fix), then release 1.4.0 (rename the CHANGELOG
-  section, bump the manifest).
+- **1.4.0b1** (beta) is a GitHub pre-release and runs in the owner's production HA. Since then on `main`, under
+  `[Unreleased]` in the CHANGELOG:
+  - the #37 fix;
+  - **bills**, inspired by `ha-octopus-bollette` but built on the shared coordinator: last-bill and amount-to-pay
+    sensors per supply, a `new_bill` event, monthly billed consumption and cost statistics, a signed `pdf_url` per
+    bill and the `get_bill_pdf` action;
+  - the example dashboard `docs/dashboard-bollette.yaml`, tested live on the owner's account.
+  At release, merge `[Unreleased]` into the 1.4.0 section.
+- PDF links in Markdown cards must be HTML `<a ... target="_blank">`: the frontend routes plain same-origin links
+  inside the dashboard.
+- Also on `main` since then, all closed:
+  - #39 mutation failure shape;
+  - #40 "last updated" sensors and distributor phone;
+  - #41 daily F1/F2/F3 statistics and per-day cost (indexed tariffs get no cost: their API price is the PUN spread);
+  - #42 offer comparison;
+  - #43 dispatch history, `get_dispatch_history`, minimum dispatch duration;
+  - #44 year-over-year sensors and `_previous_year` statistics.
+
+  All verified live in the dev stack. The owner dropped the cost tracker.
+- Live facts:
+  - `DAY_INTERVAL` history starts at the supply start (2024-12) and runs about 2 days late.
+  - A single page can hold 1000 days.
+- The owner's charger has smart charging on (target 100 %, ready by 04:00). Kraken plans dispatches only while the car
+  is plugged in.
+- Gas readings limit, not filed: `period_rows` books a whole monthly period at the earlier reading's day. The billed
+  statistics already give the right month.
+- Kraken deprecated the OCPP onboarding API (removal from 2027-01-23): do not build on it.
+- Next step: collect beta feedback, then release 1.4.0 with everything under `[Unreleased]`.
+- Read-only API probe on a real IT account (2026-12-13):
+  - `account.bills` returns every bill (`PeriodBasedDocumentType`, `billType: STATEMENT`, identifiers `KE-`/`KG-`).
+    It includes `attachments` (PDF), totals in cents, transactions whose `BillCharge.consumption` carries
+    kWh/Smc, `usageCost` and `supplyCharge`, and `documentDebtPosition{dueDate, remainingAmount}`.
+  - A ledger's `balanceDetails` equals minus `amountOwedByCustomerDetails`. It includes posted charges not billed yet.
+  - `measurements` with `DAY_INTERVAL` returns daily kWh split into F1/F2/F3 (`metaData.statistics[].label`).
+    `HOUR_INTERVAL`, `FIFTEEN_MIN_INTERVAL` and `RAW_INTERVAL` answer KT-CT-4710 "Unsupported aggregation
+    interval", and `statistics.costInclTax` is empty.
+  - `overdueBalance` fails with KT-CT-7899, `billingOptions.nextBillingDate` is null, and
+    `activeProductSwitchOffers` is empty.
 
 ## Operating facts
 

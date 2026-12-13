@@ -28,6 +28,7 @@ Per saperne di più sui miei progetti vai su [https://samuele.bistoletti.me/](ht
 - **Copertura completa dei dati italiani** – recupero di account, ledger, proprietà, punti di prelievo, prodotti e finestre SmartFlex pubblicati dalle API ufficiali di Octopus Energy Italy.
 - **Gestione multi-account** – rilevamento automatico di tutti i conti collegati alle credenziali e suddivisione dei dati per ciascuno di essi.
 - **Tariffe dettagliate per luce e gas** – esposizione del prodotto attivo, dei prezzi base/F2/F3, delle quote fisse, dell'unità di misura (incluso il prezzo gas in €/m³) e dei link ai termini contrattuali.
+- **Bollette** – ultima bolletta di luce e gas con dettagli e link al PDF, importo ancora da pagare con la scadenza, evento a ogni nuova bolletta e storico mensile di consumi e costi fatturati.
 - **Monitoraggio POD e PDR** – stato fornitura, date di attivazione, presenza del contatore smart e motivazioni di eventuale cessazione.
 - **Funzionalità SmartFlex** – stato dispositivi, limiti di carica, finestre di dispatch correnti/future e capacità della batteria del veicolo.
 - **Interfaccia bilingue** – nomi delle entità e stati di POD, PDR ed EV disponibili in italiano e inglese con descrizioni leggibili.
@@ -107,7 +108,7 @@ logger:
 | `sensor.octopus_<account>_electricity_last_reading` | kWh | `period_start`, `period_end`, `data_source`, `unit_of_measurement`, `register_start_value`, `register_end_value` |
 | `sensor.octopus_<account>_electricity_last_daily_reading` | kWh | `period_start`, `period_end`, `data_source`, `unit_of_measurement`, `register_start_value`, `register_end_value` |
 | `sensor.octopus_<account>_electricity_last_reading_date` | data | — |
-| `sensor.octopus_<account>_electricity_meter_status` | testo | `account_number`, `pod`, `supply_point_id`, `enrollment_status`, `enrollment_started_at`, `supply_started_at`, `is_smart_meter`, `cancellation_reason` |
+| `sensor.octopus_<account>_electricity_meter_status` | testo | `account_number`, `pod`, `supply_point_id`, `enrollment_status`, `enrollment_started_at`, `supply_started_at`, `is_smart_meter`, `cancellation_reason`, `distributor_phone_number` (numero del distributore per i guasti) |
 | `sensor.octopus_<account>_gas_last_reading` | m³ | `recorded_at`, `measurement_type`, `measurement_source`, `unit_of_measurement` |
 | `sensor.octopus_<account>_gas_last_reading_date` | data | — |
 | `sensor.octopus_<account>_gas_meter_status` | testo | `account_number`, `pdr`, `enrollment_status`, `enrollment_started_at`, `supply_started_at`, `is_smart_meter`, `cancellation_reason` |
@@ -116,9 +117,23 @@ Nota: `electricity_last_reading` è la lettura cumulativa del contatore, mentre 
 
 **Saldi e contratti**
 
-- `sensor.octopus_<account>_electricity_balance`, `sensor.octopus_<account>_gas_balance`, `sensor.octopus_<account>_heat_balance` e `sensor.octopus_<account>_<ledger>_balance` riportano i saldi monetari forniti dall'API.
+- `sensor.octopus_<account>_electricity_balance`, `sensor.octopus_<account>_gas_balance`, `sensor.octopus_<account>_heat_balance` e `sensor.octopus_<account>_<ledger>_balance` riportano i saldi monetari forniti dall'API. Il saldo è la differenza tra quanto Octopus ha addebitato e quanto hai pagato: un valore **negativo** è un importo addebitato e non ancora pagato (per esempio l'ultima bolletta, non ancora scaduta e non ancora addebitata in conto, o consumi già registrati ma non ancora fatturati); un valore positivo è un credito. Per questo può essere diverso da zero anche quando l'area clienti mostra 0,00 € perché non c'è ancora nulla di scaduto.
 - `sensor.octopus_<account>_electricity_contract_start`, `_electricity_contract_end` e `_electricity_contract_days_until_expiry` espongono rispettivamente data di attivazione, data di termine e giorni residui del contratto luce (equivalenti disponibili per il gas).
 - `sensor.octopus_<account>_vehicle_battery_size` indica la capacità stimata dell'accumulatore e fornisce gli attributi `account_number`, `device_id`, `device_name`, `vehicle_model`.
+
+**Bollette**
+
+Per ogni fornitura (luce e gas) che ha almeno una bolletta:
+
+- `sensor.octopus_<account>_<electricity|gas>_last_bill` (*Ultima bolletta luce/gas*): importo dell'ultima bolletta (addebiti meno accrediti, IVA inclusa). Negli attributi: numero, data di emissione, periodo, scadenza, importo residuo (`amount_remaining`), addebiti, accrediti, IVA, consumo e unità (kWh o Smc), quota energia, quota fissa, prezzo medio per unità (`unit_price`, tasse e quota fissa incluse), le ultime 12 bollette (`recent_bills`, ognuna con il proprio `pdf_url`) e `pdf_url`. `pdf_url` è un link che apre il PDF della bolletta: è firmato da Home Assistant, funziona anche senza login (per esempio dall'app) e vale 24 ore, quindi non va condiviso. In una card Markdown usa un link HTML con `target="_blank"`: un normale link Markdown verso l'indirizzo di Home Assistant viene aperto dentro la dashboard, dove non mostra nulla. Per esempio, con l'ID entità del tuo sensore: `<a href="{{ state_attr('sensor.<id_del_sensore_ultima_bolletta_luce>', 'pdf_url') }}" target="_blank">Apri il PDF</a>`.
+- `sensor.octopus_<account>_<electricity|gas>_amount_to_pay` (*Luce/Gas da pagare*): quanto resta da pagare sulle bollette della fornitura, 0 se è tutto pagato. Negli attributi la scadenza più vicina (`due_date`) e le bollette non ancora pagate. A differenza del saldo, non conta i consumi registrati ma non ancora fatturati.
+- `event.octopus_<account>_new_bill` (*Nuova bolletta*): evento `new_bill` a ogni bolletta emessa, con numero, fornitura, periodo, importo, residuo, scadenza e consumo. Alla prima installazione le bollette già emesse non generano eventi; dopo un riavvio vengono segnalate quelle emesse mentre Home Assistant era spento.
+
+- `sensor.octopus_<account>_<electricity|gas>_cost_year_to_date` (*Spesa luce/gas da inizio anno*) e `_cost_last_12_months` (*Spesa luce/gas ultimi 12 mesi*): spesa fatturata dei mesi dell'anno in corso e degli ultimi 12 mesi fatturati. Negli attributi: periodo, consumi, prezzo variabile medio (`unit_price`: quota energia diviso consumo, IVA e quota fissa escluse) e il confronto con gli stessi mesi dell'anno prima (`previous_cost`, `previous_consumption`, `previous_unit_price`, `cost_change_pct`, `consumption_change_pct`). Le variazioni contano solo i mesi fatturati in entrambi gli anni (`compared_months`), così un contratto iniziato a metà anno o un mese non ancora fatturato non le falsano. Il prezzo variabile mostra l'andamento del prezzo anche quando i consumi cambiano molto.
+
+Le bollette vengono lette ogni 6 ore. Per le statistiche mensili vedi "Statistiche per la Dashboard Energia".
+
+**Dashboard d'esempio.** [`docs/dashboard-bollette.yaml`](docs/dashboard-bollette.yaml) è una dashboard pronta, fatta solo con card standard: per luce e gas mostra ultima bolletta e importo da pagare, il dettaglio dell'ultima bolletta con il link al PDF, la tabella delle ultime 12 bollette con il PDF di ciascuna, la spesa da inizio anno e degli ultimi 12 mesi confrontata con l'anno prima e i grafici mensili di costo e consumo fatturati affiancati all'anno prima. Le istruzioni sono all'inizio del file: crea una dashboard vuota, incolla il file nell'editor di configurazione e sostituisci `a_1b2c3d4e` con il tuo numero di account.
 
 **SmartFlex e dispatch**
 
@@ -146,6 +161,12 @@ Per ogni tariffa riportata sul sito Octopus viene creato un sensore dedicato `se
 | `charge_f1`, `charge_f2`, `charge_f3` | Prezzi €/kWh o €/Smc per fascia |
 | `standing_charge_annual` | Quota fissa annuale nella valuta originaria |
 
+**Confronto con le offerte pubbliche**
+
+`sensor.octopus_<account>_<electricity|gas>_offer_comparison` (*Risparmio con altra offerta luce/gas*) ricalcola i tuoi consumi reali con ogni offerta pubblica a prezzo fisso e con la tua offerta attuale. Per la luce usa i consumi per fascia F1/F2/F3 degli ultimi 365 giorni, per il gas i consumi fatturati degli ultimi 12 mesi. Il valore è quanto avresti risparmiato nel periodo con l'offerta più conveniente: **positivo** se un'offerta costa meno della tua, **negativo** se la tua è già la più conveniente. Negli attributi: periodo, consumi (per la luce anche per fascia), costo con la tua offerta, offerta più conveniente e la classifica di tutte le offerte (`offers`, con costo e risparmio).
+
+Il confronto è una stima e considera solo ciò che cambia tra un'offerta e l'altra, cioè prezzo della materia prima e quota fissa (rapportata al periodo). Trasporto, oneri di sistema e imposte sono uguali per tutte le offerte e non sono inclusi, quindi i costi non sono il totale della bolletta. Applica i prezzi di oggi a tutto il periodo. Le offerte indicizzate (Flex, PLACET variabile) sono escluse perché il loro prezzo dipende dal PUN/PSV, che l'API non fornisce; se la tua offerta è indicizzata il risparmio non è calcolabile e compaiono solo i costi delle offerte. I sensori compaiono quando ci sono i dati che servono: i consumi giornalieri per la luce, le bollette per il gas.
+
 I prezzi vengono aggiornati ogni ora. Se il sito delle tariffe non risponde, il retry avviene automaticamente ogni 5 minuti utilizzando l'ultimo valore valido come cache; i sensori non passano mai in stato Unknown durante un'interruzione temporanea del sito.
 
 - `sensor.<account>_ultima_sessione_di_ricarica` – energia caricata nell'ultima sessione (kWh) di ogni auto o caricatore; attributi `start`, `end`, `session_type` (smart/boost), variazione dello stato di carica e, se fornito da Kraken, `cost`. Aggiornato ogni 15 minuti.
@@ -154,6 +175,7 @@ I prezzi vengono aggiornati ogni ora. Se il sito delle tariffe non risponde, il 
 
 - `number.octopus_<account>_<device_id>_charge_target` – imposta il target di ricarica SmartFlex (10–100%, passi da 1). L'aggiornamento viene propagato al coordinatore condiviso, che mantiene coerenti sensori e controlli.
 - `number.octopus_<account>_smart_charging_discount` – sconto Intelligent Octopus (%, predefinito 30) usato per stimare il risparmio delle ricariche smart (vedi "Statistiche per la Dashboard Energia"). L'API non lo fornisce: allinealo al regolamento in vigore o alla bolletta. Creato solo se l'account ha un'auto o un caricatore.
+- `number.octopus_<account>_min_dispatch_duration` (*Durata minima ricarica pianificata*) – minuti, predefinito 0: le ricariche pianificate più brevi vengono ignorate dal sensore binario di dispatch e dai sensori delle ricariche pianificate (restano nello storico). Utile se Octopus pianifica brevi finestre che non vuoi usare nelle automazioni. Creato solo se l'account ha un'auto o un caricatore.
 
 ### Select
 
@@ -180,9 +202,22 @@ I prezzi vengono aggiornati ogni ora. Se il sito delle tariffe non risponde, il 
   - `reading_date`: data della lettura, oggi se omessa (facoltativo)
   - `account_number`: serve solo con più account Octopus con fornitura gas (facoltativo)
 
-Le entità dei dispositivi smart (switch, number, select) vengono create solo se il dispositivo supporta la funzione corrispondente secondo Kraken (`capabilities`). Se il collegamento tra Octopus e l'auto o il caricatore scade, compare una segnalazione in **Impostazioni → Sistema → Riparazioni**: va ricollegato dall'app Octopus.
+- `octopus_energy_it.get_dispatch_history` – restituisce le ricariche pianificate (dispatch) e le sessioni di ricarica di un dispositivo in un intervallo, da usare con `response_variable`. Octopus mostra solo le ricariche ancora pianificate: l'integrazione le conserva per 7 giorni, così si può ricostruire per esempio perché l'auto stava caricando alle 03:00. Ogni dispatch riporta inizio, fine, tipo, energia prevista e quando è stato visto pianificato la prima e l'ultima volta (se sparisce dal piano prima della fine è stato annullato o accorciato).
+  - `device_id`: ID del dispositivo (obbligatorio)
+  - `start`: inizio dell'intervallo; da solo, il momento da verificare (facoltativo)
+  - `end`: fine dell'intervallo; senza `start` e `end`, le ultime 24 ore (facoltativo)
+
+- `octopus_energy_it.get_bill_pdf` – restituisce un link temporaneo (circa un'ora) al PDF di una bolletta, da usare con `response_variable` in uno script o un'automazione
+  - `bill_number`: numero della bolletta, per esempio `KE-26-1B2C3D4E-011`; l'ultima se omesso (facoltativo)
+  - `commodity`: `electricity` o `gas`, per l'ultima bolletta di una sola fornitura (facoltativo)
+  - `account_number`: serve solo con più account Octopus (facoltativo)
+  - Risposta: `bill_number`, `commodity`, `issued_date`, `filename`, `url`, `expires_at`
+
+Le entità dei dispositivi smart (switch, number, select) vengono create solo se il dispositivo supporta la funzione corrispondente secondo Kraken (`capabilities`). Se Octopus perde il collegamento con l'auto o il caricatore (autenticazione fallita, connessione persa da più di un'ora, dispositivo scollegato dal produttore), compare una segnalazione in **Impostazioni → Sistema → Riparazioni** che indica se ricollegarlo dall'app Octopus o rimuoverlo e aggiungerlo di nuovo. Si chiude da sola quando il collegamento torna attivo.
 
 ### Diagnostica
+
+I sensori diagnostici *Dati account aggiornati*, *Letture aggiornate*, *Bollette aggiornate* e *Sessioni di ricarica aggiornate* (le sessioni solo con un'auto o un caricatore) indicano quando l'integrazione ha letto con successo quei dati l'ultima volta. Sono disattivati di default: si attivano dalla pagina del dispositivo, nella sezione *Diagnostica*. Servono per esempio in un'automazione che avvisa se le letture non si aggiornano da giorni.
 
 Da **Impostazioni → Dispositivi e servizi → Octopus Energy Italy → ⋮ → Scarica diagnostica** si ottiene un file con dati personali, credenziali, POD/PDR e numeri di account oscurati, le ultime letture grezze del contatore e il consumo dei punti API orari. Allegalo alle segnalazioni di problemi.
 
@@ -192,6 +227,7 @@ Da **Impostazioni → Dispositivi e servizi → Octopus Energy Italy → ⋮ →
 - Account, saldi, tariffe e contratti: ogni **15 minuti**.
 - Letture del contatore luce e gas: ogni **30 minuti** (Octopus le pubblica una volta al giorno o al mese).
 - Sessioni di ricarica: ogni **15 minuti** (le ultime 10); al primo avvio viene letto tutto lo storico disponibile.
+- Bollette: ogni **6 ore** (Octopus emette una bolletta al mese per fornitura).
 
 Octopus limita le richieste per utente, e i limiti sono condivisi con l'app Octopus: per questo l'intervallo non è configurabile. Per un aggiornamento immediato usa l'azione `homeassistant.update_entity` su un'entità dell'integrazione. Il consumo dei limiti è visibile nella diagnostica.
 
@@ -202,8 +238,12 @@ Le letture del contatore arrivano all'API con qualche giorno di ritardo, quindi 
 | Statistica | Unità | Note |
 |---|---|---|
 | `octopus_energy_it:<account>_electricity_consumption` | kWh | Consumo elettrico attribuito ai giorni delle letture; ripartizione stimata se mancano letture giornaliere |
-| `octopus_energy_it:<account>_electricity_cost` | EUR | Consumo × prezzo attuale; solo per tariffe monorarie (con le letture giornaliere non si può ripartire il consumo per fascia F1/F2/F3) |
+| `octopus_energy_it:<account>_electricity_consumption_f1`, `_f2`, `_f3` | kWh | Consumo elettrico giornaliero di ogni fascia oraria, fornito da Octopus per tutto lo storico della fornitura |
+| `octopus_energy_it:<account>_electricity_cost` | EUR | Costo della materia prima: kWh di ogni fascia × prezzo di quella fascia nell'offerta valida quel giorno, quindi corretto anche per le tariffe a fasce e dopo un cambio di offerta. Non calcolato per le tariffe indicizzate (Flex, PLACET variabile): il loro prezzo dipende dal PUN, che l'API non fornisce. Se Octopus non fornisce i consumi per fascia, e solo per le tariffe monorarie: consumo delle letture × prezzo attuale |
 | `octopus_energy_it:<account>_gas_consumption` | m³ | Consumo gas tra due letture, ripartito sui giorni dell'intervallo come stima |
+| `octopus_energy_it:<account>_electricity_billed_consumption`, `_gas_billed_consumption` | kWh, m³ | Consumo **fatturato** di ogni mese, dalle bollette (il gas è fatturato in Smc, riportati come m³) |
+| `octopus_energy_it:<account>_electricity_billed_cost`, `_gas_billed_cost` | EUR | Costo **fatturato** di ogni mese per la fornitura, IVA e quota fissa incluse, come addebitato in bolletta; senza accrediti (premi, bonus) e senza canone RAI |
+| `octopus_energy_it:<account>_<electricity\|gas>_billed_cost_previous_year`, `_billed_consumption_previous_year` | EUR, kWh/m³ | I valori fatturati spostati avanti di 12 mesi, fino al mese corrente: in un grafico mensile affiancano ogni mese allo stesso mese dell'anno prima |
 | `octopus_energy_it:<account>_<dispositivo>_smart_charging` | kWh | Energia delle ricariche smart di un'auto o caricatore, distribuita sulle ore della sessione |
 | `octopus_energy_it:<account>_<dispositivo>_boost_charging` | kWh | Energia delle ricariche "Ricarica adesso" (boost), a prezzo pieno |
 | `octopus_energy_it:<account>_<dispositivo>_smart_charging_saving` | EUR | Risparmio **stimato**: kWh smart × prezzo attuale × sconto Intelligent Octopus; solo per tariffe monorarie |
@@ -224,7 +264,9 @@ Successivamente, ogni **ora** viene richiesto nuovamente un intervallo mobile di
 
 I sensori dell'ultima lettura continuano a usare una piccola finestra recente (10 misurazioni elettriche / 5 letture gas); questa finestra non limita più il recupero storico e non scrive statistiche in concorrenza con l'importatore storico.
 
-Il costo è una **stima al prezzo attuale**, non una ricostruzione della bolletta o delle tariffe storiche. Le correzioni riguardano le statistiche esterne dell'integrazione, non lo storico del vecchio sensore o di un helper Utility Meter. Sostituisci la vecchia sorgente nella Dashboard Energia senza aggiungere entrambe, per evitare doppi conteggi.
+Il costo dell'elettricità riguarda la sola materia prima e non è una ricostruzione della bolletta: è calcolato dai consumi giornalieri per fascia (F1/F2/F3), ciascuna al prezzo dell'offerta valida quel giorno. I consumi per fascia coprono tutto lo storico della fornitura e arrivano da Octopus con circa due giorni di ritardo; l'API italiana non fornisce consumi orari o al quarto d'ora. I giorni già presenti nella statistica del costo non vengono riscritti. Solo se Octopus non fornisce i consumi per fascia il costo resta una **stima al prezzo attuale**, limitata alle tariffe monorarie. Le correzioni riguardano le statistiche esterne dell'integrazione, non lo storico del vecchio sensore o di un helper Utility Meter. Sostituisci la vecchia sorgente nella Dashboard Energia senza aggiungere entrambe, per evitare doppi conteggi.
+
+Le statistiche **fatturate** coprono tutto lo storico delle bollette, una riga per mese attribuita al primo giorno del mese, e vengono riscritte quando Octopus rifattura un mese (per esempio quando una lettura gas stimata viene sostituita da una reale): conta solo l'ultimo addebito di ogni mese. Sono il modo per avere nella Dashboard Energia il costo reale anche del gas e delle tariffe a fasce, ma con dettaglio mensile: nella vista giornaliera il mese compare tutto nel primo giorno. Per confrontare i mesi con l'anno precedente usa una card *Grafico statistiche* a barre con periodo *mese* e le due serie, quella fatturata e quella `_previous_year` (come nella dashboard d'esempio).
 
 Le statistiche di ricarica riportano gli stessi dati della schermata *Analisi di ricarica* dell'app Octopus, a partire dal giorno in cui il dispositivo è stato collegato. Si possono mostrare con la card *Grafico statistiche*. Il risparmio è una stima: Octopus applica lo sconto in bolletta solo alla componente materia prima delle ricariche programmate dall'app e conteggia il minimo tra i kWh misurati dal dispositivo e quelli del contatore. L'API non fornisce né il costo delle sessioni né il risparmio. Cambiare lo sconto modifica solo il risparmio calcolato da quel momento in poi.
 

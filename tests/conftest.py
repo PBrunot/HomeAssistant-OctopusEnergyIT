@@ -129,12 +129,6 @@ def _install_config_flow_stub(ce) -> None:
 def _install_stubs() -> None:
     """Install all required stubs (safe to call multiple times)."""
 
-    storage = _stub("homeassistant.helpers.storage")
-    storage.Store = MagicMock(
-        side_effect=lambda *args, **kwargs: types.SimpleNamespace(
-            async_load=AsyncMock(return_value=None), async_save=AsyncMock()
-        )
-    )
     notifications = _stub("homeassistant.components.persistent_notification")
     notifications.async_create = MagicMock()
     translation = _stub("homeassistant.helpers.translation")
@@ -219,6 +213,7 @@ def _install_stubs() -> None:
             SWITCH="switch",
             NUMBER="number",
             SELECT="select",
+            EVENT="event",
         )
 
     _core = _stub("homeassistant.core")
@@ -227,6 +222,11 @@ def _install_stubs() -> None:
         _core.ServiceCall = type("ServiceCall", (), {})
         _core.Event = type("Event", (), {"data": {}})
         _core.callback = lambda f: f
+    if not hasattr(_core, "SupportsResponse"):
+        _core.SupportsResponse = types.SimpleNamespace(
+            NONE="none", OPTIONAL="optional", ONLY="only"
+        )
+        _core.ServiceResponse = dict
 
     _exc = _stub("homeassistant.exceptions")
     if not hasattr(_exc, "HomeAssistantError"):
@@ -347,6 +347,7 @@ def _install_stubs() -> None:
                 return None
 
         _dt.utcnow = lambda: datetime.now(tz=UTC)
+        _dt.now = lambda: datetime.now(_local_tz)
         _dt.parse_datetime = _parse_dt
         _dt.parse_date = _parse_date
         _dt.as_utc = _as_utc
@@ -519,6 +520,75 @@ def _install_stubs() -> None:
     if not hasattr(_sel, "SelectEntity"):
         _sel.SelectEntity = type("SelectEntity", (), {})
 
+    _event = _stub("homeassistant.components.event")
+    if not hasattr(_event, "EventEntity"):
+
+        class _EventEntity:
+            """Records the triggered events like Home Assistant's EventEntity."""
+
+            def _trigger_event(self, event_type, event_attributes=None):
+                self.__dict__.setdefault("triggered", []).append(
+                    (event_type, event_attributes)
+                )
+
+            async def async_get_last_state(self):
+                return None
+
+        _event.EventEntity = _EventEntity
+
+    _storage = _stub("homeassistant.helpers.storage")
+    if not hasattr(_storage, "Store"):
+
+        class _Store:
+            """In-memory Store: ``saved`` holds what async_delay_save would write."""
+
+            def __init__(self, hass, version, key, **_kw):
+                self.key = key
+                self.loaded = None
+                self.saved = None
+                self.removed = False
+
+            async def async_load(self):
+                return self.loaded
+
+            def async_delay_save(self, data_func, delay=0):
+                self.saved = data_func()
+
+            async def async_save(self, data):
+                self.saved = data
+
+            async def async_remove(self):
+                self.removed = True
+
+        _storage.Store = _Store
+
+    _http = _stub("homeassistant.components.http")
+    if not hasattr(_http, "HomeAssistantView"):
+
+        class _HomeAssistantView:
+            @staticmethod
+            def json_message(message, status_code=200):
+                return {"message": message, "status": status_code}
+
+        _http.HomeAssistantView = _HomeAssistantView
+        _http.KEY_HASS = "hass"
+        _http_auth = _stub("homeassistant.components.http.auth")
+        _http_auth.async_sign_path = MagicMock(
+            side_effect=lambda _hass, path, _expires, **_kw: f"{path}?authSig=x"
+        )
+
+    _web = _stub("aiohttp.web")
+    if not hasattr(_web, "HTTPFound"):
+
+        class _HTTPFound(Exception):
+            def __init__(self, location):
+                super().__init__(location)
+                self.location = location
+
+        _web.HTTPFound = _HTTPFound
+        _web.Request = object
+        _web.StreamResponse = object
+
 
 _install_stubs()
 
@@ -594,6 +664,9 @@ def mock_api():
     api.get_vehicle_devices = AsyncMock(return_value=[])
     api.fetch_gas_meter_readings = AsyncMock(return_value=[])
     api.fetch_electricity_measurements = AsyncMock(return_value=[])
+    api.fetch_bills = AsyncMock(return_value=[])
+    api.last_fetched = MagicMock(return_value=None)
+    api.fetch_electricity_daily = AsyncMock(return_value=[])
     return api
 
 

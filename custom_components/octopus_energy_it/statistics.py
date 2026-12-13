@@ -49,7 +49,9 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+from .bills import previous_year_months
 from .const import DOMAIN
+from .tariff_comparison import is_indexed as _is_indexed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +62,19 @@ POWER_FACTOR = "power_factor"
 SMART_CHARGING = "smart_charging"
 BOOST_CHARGING = "boost_charging"
 SMART_CHARGING_SAVING = "smart_charging_saving"
+ELECTRICITY_BANDS = {
+    "F1": "electricity_consumption_f1",
+    "F2": "electricity_consumption_f2",
+    "F3": "electricity_consumption_f3",
+}
+BILLED = {
+    "electricity": ("electricity_billed_consumption", "electricity_billed_cost"),
+    "gas": ("gas_billed_consumption", "gas_billed_cost"),
+}
+# Units of the billed consumption: Octopus bills gas in standard cubic metres
+# (Smc), which Home Assistant has no unit for; they are stored as m³.
+PREVIOUS_YEAR = "_previous_year"
+_BILLED_UNITS = {"electricity": ("kWh", "energy"), "gas": ("m³", "volume")}
 
 _NAMES = {
     ELECTRICITY: "Octopus {account} electricity consumption",
@@ -69,6 +84,23 @@ _NAMES = {
     SMART_CHARGING: "Octopus {account} smart charging",
     BOOST_CHARGING: "Octopus {account} boost charging",
     SMART_CHARGING_SAVING: "Octopus {account} estimated smart charging saving",
+    "electricity_consumption_f1": "Octopus {account} electricity consumption F1",
+    "electricity_consumption_f2": "Octopus {account} electricity consumption F2",
+    "electricity_consumption_f3": "Octopus {account} electricity consumption F3",
+    "electricity_billed_consumption": "Octopus {account} billed electricity consumption",
+    "electricity_billed_cost": "Octopus {account} billed electricity cost",
+    "gas_billed_consumption": "Octopus {account} billed gas consumption",
+    "gas_billed_cost": "Octopus {account} billed gas cost",
+    "electricity_billed_consumption_previous_year": (
+        "Octopus {account} billed electricity consumption, previous year"
+    ),
+    "electricity_billed_cost_previous_year": (
+        "Octopus {account} billed electricity cost, previous year"
+    ),
+    "gas_billed_consumption_previous_year": (
+        "Octopus {account} billed gas consumption, previous year"
+    ),
+    "gas_billed_cost_previous_year": "Octopus {account} billed gas cost, previous year",
 }
 
 # Session types of SmartFlexChargingSession.type
@@ -208,6 +240,106 @@ def period_rows(
         rows.append({"start": start, "sum": round(running, 6)})
     last_start = rows[-1]["start"] if rows else cursor.start
     return rows, Cursor(last_start, running)
+
+
+def monthly_rows(months: Iterable[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    """Return one statistic row per billed month, booked at its local first day.
+
+    The whole series is rebuilt from zero: Octopus can re-bill a past month,
+    which changes every later ``sum``.
+    """
+    rows: list[dict[str, Any]] = []
+    running = 0.0
+    for month in months:
+        day = dt_util.parse_date(month.get("month") or "")
+        value = month.get(key)
+        if day is None or value is None:
+            continue
+        running += float(value)
+        rows.append(
+            {
+                "start": dt_util.as_utc(dt_util.start_of_local_day(day)),
+                "state": round(float(value), 4),
+                "sum": round(running, 4),
+            }
+        )
+    return rows
+
+
+def _day_start(day: dict[str, Any]) -> datetime | None:
+    parsed = dt_util.parse_datetime(day.get("start") or "")
+    return dt_util.as_utc(parsed) if parsed else None
+
+
+def daily_band_amounts(
+    days: Iterable[dict[str, Any]], band: str
+) -> dict[datetime, float]:
+    """Return the kWh of one time band per day, keyed by the day's start."""
+    amounts: dict[datetime, float] = {}
+    for day in days:
+        start = _day_start(day)
+        value = (day.get("bands") or {}).get(band)
+        if start is not None and value is not None:
+            amounts[start] = max(0.0, float(value))
+    return amounts
+
+
+def band_prices(
+    products: Iterable[dict[str, Any]], moment: datetime
+) -> dict[str, float] | None:
+    """Return the €/kWh price of each band under the product valid at *moment*.
+
+    None when no product covers that moment, when the product is indexed
+    (its price is the spread over the wholesale price, not the price) or
+    when it has no price. A single-rate product has the same price in every
+    band.
+    """
+    current = None
+    current_from = None
+    for product in products:
+        valid_from = dt_util.parse_datetime(product.get("validFrom") or "")
+        if valid_from is None or dt_util.as_utc(valid_from) > moment:
+            continue
+        valid_to = dt_util.parse_datetime(product.get("validTo") or "")
+        if valid_to is not None and dt_util.as_utc(valid_to) <= moment:
+            continue
+        if current_from is None or dt_util.as_utc(valid_from) > current_from:
+            current, current_from = product, dt_util.as_utc(valid_from)
+    if current is None or _is_indexed(current):
+        return None
+    pricing = current.get("pricing") or {}
+    base = pricing.get("base")
+    if base is None:
+        return None
+    return {
+        "F1": float(base),
+        "F2": float(pricing["f2"] if pricing.get("f2") is not None else base),
+        "F3": float(pricing["f3"] if pricing.get("f3") is not None else base),
+    }
+
+
+def daily_costs(
+    days: Iterable[dict[str, Any]], products: list[dict[str, Any]]
+) -> dict[datetime, float]:
+    """Return the energy cost of each day: kWh of every band x its price.
+
+    Days without a usable price (indexed product, no product) are left out.
+    """
+    costs: dict[datetime, float] = {}
+    for day in days:
+        start = _day_start(day)
+        bands = day.get("bands") or {}
+        if start is None or not bands:
+            continue
+        prices = band_prices(products, start)
+        if prices is None:
+            continue
+        costs[start] = sum(
+            max(0.0, float(kwh)) * prices[band]
+            for band, kwh in bands.items()
+            if band in prices and kwh is not None
+        )
+    return costs
 
 
 def readings_to_points(
@@ -356,9 +488,11 @@ class StatisticsImporter:
         self._hass = hass
         self._downloads: dict[str, tuple[Any, ...]] = {}
         self._cursors: dict[str, Cursor] = {}
+        # statistic ID -> rows last written by async_import_bills
+        self._billed: dict[str, list[dict[str, Any]]] = {}
 
     async def _cursor(self, stat_id: str) -> Cursor:
-        """Return where a charging series ends, read from the recorder once."""
+        """Return where an append-only series ends, read from the recorder once."""
         if (cursor := self._cursors.get(stat_id)) is not None:
             return cursor
         last = await get_instance(self._hass).async_add_executor_job(
@@ -573,7 +707,12 @@ class StatisticsImporter:
         *,
         smart_charging_discount: float = 0.0,
     ) -> int:
-        """Import the electricity, gas and charging statistics of an account.
+        """Reconcile the reading statistics of an account, then the polled ones.
+
+        The register readings in *account* replace the stored days they cover
+        (see ``async_import``); HistorySync calls this with a complete
+        download. Whatever else *account* holds is imported as in
+        ``async_import_account_polled``. Return the reading rows written.
 
         *smart_charging_discount* is the Intelligent Octopus discount as a
         fraction (0.3 for 30 %).
@@ -590,6 +729,9 @@ class StatisticsImporter:
                 unit="kWh",
                 unit_class="energy",
             )
+        # The cost statistic has one writer: the daily consumption per band
+        # when Octopus provides it, else the readings at the current price.
+        if electricity and not account.get("electricity_daily"):
             price = _flat_electricity_price(account)
             if price is not None:
                 written += await self.async_import(
@@ -609,19 +751,32 @@ class StatisticsImporter:
                 account_number, GAS, gas, unit="m³", unit_class="volume"
             )
 
-        await self.async_import_account_charging(
+        await self.async_import_account_polled(
             account_number, account, smart_charging_discount=smart_charging_discount
         )
         return written
 
-    async def async_import_account_charging(
+    async def async_import_account_polled(
         self,
         account_number: str,
         account: dict[str, Any],
         *,
         smart_charging_discount: float = 0.0,
     ) -> None:
-        """Import the charging statistics of every device of an account."""
+        """Import the statistics that need no reading history download.
+
+        Daily consumption per band and its cost, billed months and the
+        charging sessions of every device. They are append-only or rewritten
+        whole, so the coordinator imports them at every update.
+        """
+        daily = account.get("electricity_daily") or []
+        if daily:
+            await self.async_import_daily(
+                account_number, daily, account.get("products") or []
+            )
+
+        self.async_import_bills(account_number, account.get("bills") or {})
+
         price = _flat_electricity_price(account)
         for device in account.get("devices") or []:
             if isinstance(device, dict) and device.get("id"):
@@ -632,15 +787,98 @@ class StatisticsImporter:
                     discount=smart_charging_discount,
                 )
 
+    async def async_import_daily(
+        self,
+        account_number: str,
+        days: list[dict[str, Any]],
+        products: list[dict[str, Any]],
+    ) -> None:
+        """Import the daily kWh of each time band and the daily energy cost.
+
+        The cost prices each band with the product valid on that day, so it
+        works for single-rate and time-of-use tariffs alike.
+        """
+        for band, kind in ELECTRICITY_BANDS.items():
+            stat_id = statistic_id(account_number, kind)
+            rows, cursor = hourly_rows(
+                daily_band_amounts(days, band), await self._cursor(stat_id)
+            )
+            if self._write(
+                stat_id,
+                _NAMES[kind].format(account=account_number),
+                rows,
+                unit="kWh",
+                unit_class="energy",
+            ):
+                self._cursors[stat_id] = cursor
+        stat_id = statistic_id(account_number, ELECTRICITY_COST)
+        rows, cursor = hourly_rows(
+            daily_costs(days, products), await self._cursor(stat_id)
+        )
+        if self._write(
+            stat_id,
+            _NAMES[ELECTRICITY_COST].format(account=account_number),
+            rows,
+            unit=self._hass.config.currency,
+            unit_class=None,
+        ):
+            self._cursors[stat_id] = cursor
+
+    def async_import_bills(self, account_number: str, supplies: dict[str, Any]) -> None:
+        """Import the billed consumption and cost of each month, per supply.
+
+        A series is rewritten whole, and only when its rows changed (bills
+        are read again every few hours and rarely change).
+        """
+        for commodity, supply in supplies.items():
+            if commodity not in BILLED:
+                continue
+            months = supply.get("monthly") or []
+            # The same months a year later, to plot next to the current ones.
+            shifted = previous_year_months(months, dt_util.now().date())
+            consumption_kind, cost_kind = BILLED[commodity]
+            unit, unit_class = _BILLED_UNITS[commodity]
+            for kind, key, kind_unit, kind_class, series in (
+                (consumption_kind, "consumption", unit, unit_class, months),
+                (cost_kind, "cost", self._hass.config.currency, None, months),
+                (
+                    f"{consumption_kind}{PREVIOUS_YEAR}",
+                    "consumption",
+                    unit,
+                    unit_class,
+                    shifted,
+                ),
+                (
+                    f"{cost_kind}{PREVIOUS_YEAR}",
+                    "cost",
+                    self._hass.config.currency,
+                    None,
+                    shifted,
+                ),
+            ):
+                stat_id = statistic_id(account_number, kind)
+                rows = monthly_rows(series, key)
+                if not rows or self._billed.get(stat_id) == rows:
+                    continue
+                self._write(
+                    stat_id,
+                    _NAMES[kind].format(account=account_number),
+                    rows,
+                    unit=kind_unit,
+                    unit_class=kind_class,
+                )
+                self._billed[stat_id] = rows
+
 
 def _flat_electricity_price(account: dict[str, Any]) -> float | None:
     """Return the €/kWh price of a single-rate tariff, else None.
 
-    Daily readings cannot be split by time band, so no cost is imported for
-    time-of-use (F1/F2/F3) tariffs rather than an inaccurate one.
+    Register readings cannot be split by time band, so no cost is derived
+    from them for time-of-use (F1/F2/F3) tariffs; nor for indexed tariffs,
+    whose price is only the spread over the wholesale price.
     """
     product = account.get("current_electricity_product") or {}
-    if product.get("isTimeOfUse"):
+    if product.get("isTimeOfUse") or _is_indexed(product):
         return None
     price = account.get("electricity_consumption_charge")
     try:

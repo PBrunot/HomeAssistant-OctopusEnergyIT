@@ -118,6 +118,15 @@
     },
     "gas_reading_failed": {
       "message": "Non è stato possibile inviare la lettura gas a Octopus. Controlla i log per i dettagli."
+    },
+    "bill_not_found": {
+      "message": "Nessuna bolletta corrispondente. Con più account Octopus indica anche il numero di account."
+    },
+    "bill_pdf_failed": {
+      "message": "Non è stato possibile leggere il PDF della bolletta da Octopus. Controlla il log per i dettagli."
+    },
+    "bill_pdf_missing": {
+      "message": "Octopus non ha un PDF per la bolletta {bill}."
     }
   },
   "issues": {
@@ -127,7 +136,15 @@
     },
     "device_reauthentication_required": {
       "title": "Dispositivo smart Octopus da ricollegare",
-      "description": "Il collegamento tra Octopus e **{device}** è scaduto, quindi la ricarica intelligente non può controllarlo. Ricollega il dispositivo dall'app Octopus Energy; questa segnalazione si chiude da sola subito dopo."
+      "description": "Octopus ha perso il collegamento con **{device}**, quindi la ricarica intelligente non può controllarlo. Ricollega il dispositivo dall'app Octopus Energy; questa segnalazione si chiude da sola subito dopo."
+    },
+    "device_readd_required": {
+      "title": "Dispositivo smart Octopus da aggiungere di nuovo",
+      "description": "Octopus ha perso il collegamento con **{device}**, quindi la ricarica intelligente non può controllarlo, e questo dispositivo non si può ricollegare. Rimuovilo dall'app Octopus Energy e aggiungilo di nuovo; questa segnalazione si chiude da sola subito dopo."
+    },
+    "device_retired": {
+      "title": "Dispositivo smart Octopus scollegato",
+      "description": "**{device}** è stato scollegato da Octopus (per esempio dal produttore), quindi la ricarica intelligente non può più controllarlo. Aggiungi di nuovo il dispositivo dall'app Octopus Energy; questa segnalazione si chiude da sola subito dopo."
     }
   },
   "entity": {
@@ -291,6 +308,48 @@
       },
       "power_factor_estimate": {
         "name": "Stima fattore di potenza"
+      },
+      "electricity_last_bill": {
+        "name": "Ultima bolletta luce"
+      },
+      "gas_last_bill": {
+        "name": "Ultima bolletta gas"
+      },
+      "electricity_amount_to_pay": {
+        "name": "Luce da pagare"
+      },
+      "gas_amount_to_pay": {
+        "name": "Gas da pagare"
+      },
+      "account_last_updated": {
+        "name": "Dati account aggiornati"
+      },
+      "readings_last_updated": {
+        "name": "Letture aggiornate"
+      },
+      "bills_last_updated": {
+        "name": "Bollette aggiornate"
+      },
+      "charging_sessions_last_updated": {
+        "name": "Sessioni di ricarica aggiornate"
+      },
+      "electricity_offer_comparison": {
+        "name": "Risparmio con altra offerta luce"
+      },
+      "gas_offer_comparison": {
+        "name": "Risparmio con altra offerta gas"
+      },
+      "electricity_cost_year_to_date": {
+        "name": "Spesa luce da inizio anno"
+      },
+      "electricity_cost_last_12_months": {
+        "name": "Spesa luce ultimi 12 mesi"
+      },
+      "gas_cost_year_to_date": {
+        "name": "Spesa gas da inizio anno"
+      },
+      "gas_cost_last_12_months": {
+        "name": "Spesa gas ultimi 12 mesi"
       }
     },
     "binary_sensor": {
@@ -312,11 +371,26 @@
       },
       "smart_charging_discount": {
         "name": "Sconto Intelligent Octopus"
+      },
+      "min_dispatch_duration": {
+        "name": "Durata minima ricarica pianificata"
       }
     },
     "select": {
       "ev_ready_time_select": {
         "name": "Orario fine ricarica EV"
+      }
+    },
+    "event": {
+      "new_bill": {
+        "name": "Nuova bolletta",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "new_bill": "Nuova bolletta"
+            }
+          }
+        }
       }
     }
   },
@@ -373,6 +447,50 @@
           "name": "Numero account",
           "description": "Serve solo se più account Octopus hanno una fornitura gas."
         }
+      }
+    },
+    "get_bill_pdf": {
+      "name": "Ottieni PDF bolletta",
+      "description": "Restituisce un link temporaneo (circa un'ora) al PDF di una bolletta: l'ultima, se non indichi un numero.",
+      "fields": {
+        "account_number": {
+          "name": "Numero account",
+          "description": "Serve solo se il login ha più account Octopus."
+        },
+        "commodity": {
+          "name": "Fornitura",
+          "description": "Luce o gas; qualsiasi se non indicata."
+        },
+        "bill_number": {
+          "name": "Numero bolletta",
+          "description": "Numero riportato sulla bolletta, per esempio KE-26-1B2C3D4E-011; l'ultima se non indicato."
+        }
+      }
+    },
+    "get_dispatch_history": {
+      "name": "Leggi lo storico delle ricariche pianificate",
+      "description": "Restituisce le ricariche pianificate (dispatch) e le sessioni di ricarica di un dispositivo smart Octopus in un intervallo di tempo (predefinito: le ultime 24 ore). Le ricariche pianificate vengono conservate per 7 giorni. Con il solo inizio, restituisce cosa succedeva in quel momento.",
+      "fields": {
+        "device_id": {
+          "name": "ID dispositivo",
+          "description": "ID Kraken del dispositivo smart (visibile negli attributi del dispositivo)."
+        },
+        "start": {
+          "name": "Inizio",
+          "description": "Inizio dell'intervallo, o il momento da verificare se non indichi la fine."
+        },
+        "end": {
+          "name": "Fine",
+          "description": "Fine dell'intervallo."
+        }
+      }
+    }
+  },
+  "selector": {
+    "commodity": {
+      "options": {
+        "electricity": "Luce",
+        "gas": "Gas"
       }
     }
   }

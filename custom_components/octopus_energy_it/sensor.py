@@ -22,8 +22,11 @@ from homeassistant.const import EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 from homeassistant.util.dt import as_utc, parse_datetime as _parse_dt, utcnow
 
+from .bill_pdf import BILL_PDF_RENEW, signed_bill_pdf_path
+from .bills import LAST_12_MONTHS, YEAR_TO_DATE, period_comparison
 from .const import CONF_HOUSE_POWER_SENSOR, DOMAIN
 from .data_processor import (
     device_battery_size_kwh,
@@ -33,6 +36,7 @@ from .data_processor import (
 from .entity import OctopusCoordinatorEntity, OctopusPublicProductsEntity, boost_flags
 from .history import HISTORY_STATES, HistorySync
 from .statistics import POWER_FACTOR, StatisticsImporter, statistic_id
+from .tariff_comparison import compare_offers, electricity_usage, gas_usage
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -337,8 +341,47 @@ def _build_sensors_for_account(  # noqa: C901 - flat list of optional sensors
         sensors.append(OctopusEvNextDispatchEndSensor(account_number, coordinator))
         sensors.append(OctopusEvPlannedDispatchesSensor(account_number, coordinator))
 
+    for commodity, supply in (account_data.get("bills") or {}).items():
+        sensors.append(OctopusLastBillSensor(account_number, coordinator, commodity))
+        if supply.get("monthly"):
+            sensors.extend(
+                OctopusBilledPeriodSensor(
+                    account_number, coordinator, commodity, period
+                )
+                for period in (YEAR_TO_DATE, LAST_12_MONTHS)
+            )
+        if supply.get("amount_to_pay") is not None:
+            sensors.append(
+                OctopusAmountToPaySensor(account_number, coordinator, commodity)
+            )
+
     if account_data.get("heat_balance", 0):
         sensors.append(OctopusHeatBalanceSensor(account_number, coordinator))
+
+    sensors.extend(
+        OctopusLastUpdatedSensor(account_number, coordinator, kind)
+        for kind in _last_updated_kinds(account_data)
+    )
+
+    if public_products_coordinator is not None:
+        if account_data.get("electricity_daily") and account_data.get(
+            "current_electricity_product"
+        ):
+            sensors.append(
+                OctopusOfferComparisonSensor(
+                    account_number,
+                    coordinator,
+                    public_products_coordinator,
+                    "electricity",
+                )
+            )
+        gas_bills = (account_data.get("bills") or {}).get("gas") or {}
+        if gas_bills.get("monthly") and account_data.get("current_gas_product"):
+            sensors.append(
+                OctopusOfferComparisonSensor(
+                    account_number, coordinator, public_products_coordinator, "gas"
+                )
+            )
 
     other_ledgers = account_data.get("other_ledgers") or {}
     sensors.extend(
@@ -970,6 +1013,7 @@ class OctopusElectricityMeterStatusSensor(OctopusCoordinatorEntity, SensorEntity
             else supply_point.get("isSmartMeter"),
             "cancellation_reason": account_data.get("electricity_cancellation_reason")
             or supply_point.get("cancellationReason"),
+            "distributor_phone_number": supply_point.get("distributorPhoneNumber"),
             "status_raw": status,
         }
 
@@ -2525,4 +2569,278 @@ class OctopusPowerFactorEstimateSensor(OctopusCoordinatorEntity, SensorEntity):
             "utility_reading_start": reading.get("start"),
             "utility_reading_end": reading.get("end"),
             "statistic_id": statistic_id(self._account_number, POWER_FACTOR),
+        }
+
+
+def _last_updated_kinds(account_data: dict[str, Any]) -> list[str]:
+    """Return the kinds of data an account reads, for the diagnostic sensors."""
+    kinds = ["account", "bills"]
+    if account_data.get("electricity_pod") or account_data.get("gas_pdr"):
+        kinds.append("readings")
+    if any(
+        device.get("deviceType") in ("ELECTRIC_VEHICLES", "CHARGE_POINTS")
+        for device in account_data.get("devices") or []
+    ):
+        kinds.append("charging_sessions")
+    return kinds
+
+
+class OctopusLastUpdatedSensor(OctopusCoordinatorEntity, SensorEntity):
+    """When a kind of data was last read successfully (diagnostic)."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, account_number, coordinator, kind: str) -> None:
+        super().__init__(account_number, coordinator)
+        self._kind = kind
+        self._attr_translation_key = f"{kind}_last_updated"
+        self._attr_unique_id = f"octopus_{account_number}_{kind}_last_updated"
+
+    @property
+    def native_value(self) -> datetime | None:
+        account_data = _get_account_data(self.coordinator, self._account_number) or {}
+        return (account_data.get("last_updated") or {}).get(self._kind)
+
+
+class OctopusOfferComparisonSensor(OctopusCoordinatorEntity, SensorEntity):
+    """Saving of the cheapest public fixed-price offer on the real consumption.
+
+    The state is the current product's cost minus the cheapest offer's over
+    the same period (positive: an offer is cheaper). Only the energy price
+    and the fixed fee count: the other bill items are the same for every
+    offer.
+    """
+
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = "EUR"
+    _attr_icon = "mdi:scale-balance"
+    _unrecorded_attributes = frozenset({"offers"})
+
+    def __init__(
+        self, account_number, coordinator, public_products_coordinator, commodity: str
+    ) -> None:
+        super().__init__(account_number, coordinator)
+        self._public = public_products_coordinator
+        self._commodity = commodity
+        self._attr_translation_key = f"{commodity}_offer_comparison"
+        self._attr_unique_id = f"octopus_{account_number}_{commodity}_offer_comparison"
+
+    def _comparison(self) -> dict[str, Any] | None:
+        account_data = _get_account_data(self.coordinator, self._account_number) or {}
+        if self._commodity == "electricity":
+            usage = electricity_usage(account_data.get("electricity_daily") or [])
+            current = account_data.get("current_electricity_product")
+        else:
+            gas = (account_data.get("bills") or {}).get("gas") or {}
+            usage = gas_usage(gas.get("monthly") or [])
+            current = account_data.get("current_gas_product")
+        offers = (self._public.data or {}).get(self._commodity) or []
+        return compare_offers(usage, current, offers)
+
+    @property
+    def native_value(self) -> float | None:
+        comparison = self._comparison()
+        if not comparison or not comparison["offers"]:
+            return None
+        return comparison["offers"][0]["saving"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        comparison = self._comparison()
+        if not comparison:
+            return {}
+        usage = comparison["usage"]
+        account_data = _get_account_data(self.coordinator, self._account_number) or {}
+        current = account_data.get(f"current_{self._commodity}_product") or {}
+        cheapest = comparison["offers"][0] if comparison["offers"] else {}
+        attributes = {
+            "period_start": usage["period_start"],
+            "period_end": usage["period_end"],
+            "period_days": usage["days"],
+            "consumption": usage["total"],
+            "current_offer": current.get("name") or current.get("displayName"),
+            "current_cost": comparison["current_cost"],
+            "cheapest_offer": cheapest.get("name"),
+            "cheapest_cost": cheapest.get("cost"),
+            "offers": comparison["offers"],
+        }
+        if self._commodity == "electricity":
+            for band, kwh in usage["bands"].items():
+                attributes[f"consumption_{band.lower()}"] = kwh
+        return attributes
+
+
+class OctopusBilledPeriodSensor(OctopusCoordinatorEntity, SensorEntity):
+    """Billed cost of the year to date or of the last 12 billed months.
+
+    The attributes compare it with the same months of the year before.
+    """
+
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = "EUR"
+    _attr_icon = "mdi:calendar-compare"
+
+    def __init__(
+        self, account_number, coordinator, commodity: str, period: str
+    ) -> None:
+        super().__init__(account_number, coordinator)
+        self._commodity = commodity
+        self._period = period
+        self._attr_translation_key = f"{commodity}_cost_{period}"
+        self._attr_unique_id = f"octopus_{account_number}_{commodity}_cost_{period}"
+
+    def _comparison(self) -> dict[str, Any] | None:
+        supply = _bill_supply(self.coordinator, self._account_number, self._commodity)
+        if not supply:
+            return None
+        return period_comparison(
+            supply.get("monthly") or [], self._period, dt_util.now().date()
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        comparison = self._comparison()
+        if comparison is None:
+            # Nothing billed yet this year: nothing spent so far.
+            return 0.0 if self._period == YEAR_TO_DATE else None
+        return comparison["cost"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        comparison = self._comparison() or {}
+        return {key: value for key, value in comparison.items() if key != "cost"}
+
+
+def _bill_supply(coordinator, account_number, commodity) -> dict[str, Any] | None:
+    account_data = _get_account_data(coordinator, account_number) or {}
+    return (account_data.get("bills") or {}).get(commodity)
+
+
+_BILL_ATTRIBUTES = (
+    "number",
+    "issued_date",
+    "period_start",
+    "period_end",
+    "due_date",
+    "amount_remaining",
+    "charges",
+    "credits",
+    "vat",
+    "consumption",
+    "unit",
+    "energy_cost",
+    "fixed_cost",
+    "unit_price",
+)
+_RECENT_BILL_ATTRIBUTES = (
+    "number",
+    "issued_date",
+    "period_start",
+    "period_end",
+    "amount",
+    "amount_remaining",
+    "due_date",
+    "consumption",
+    "unit",
+)
+
+
+class OctopusLastBillSensor(OctopusCoordinatorEntity, SensorEntity):
+    """Amount of the latest bill of a supply, with its details as attributes."""
+
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = "€"
+    _attr_icon = "mdi:receipt-text"
+    _unrecorded_attributes = frozenset({"recent_bills", "pdf_url"})
+
+    def __init__(self, account_number, coordinator, commodity: str) -> None:
+        super().__init__(account_number, coordinator)
+        self._commodity = commodity
+        self._attr_translation_key = f"{commodity}_last_bill"
+        self._attr_unique_id = f"octopus_{account_number}_{commodity}_last_bill"
+        # (bill ID, signed at, signed path) of the PDF link
+        # bill ID -> (signed at, signed path) of its PDF link
+        self._pdf_links: dict[str, tuple[datetime, str]] = {}
+
+    def _latest(self) -> dict[str, Any] | None:
+        supply = _bill_supply(self.coordinator, self._account_number, self._commodity)
+        return (supply or {}).get("latest")
+
+    def _pdf_url(self, bill: dict[str, Any]) -> str | None:
+        """Return a signed link to the bill PDF, renewed well before it expires.
+
+        The state is written every 30 seconds: signing a new link each time
+        would change the attribute at every update.
+        """
+        if not bill.get("has_pdf") or self.hass is None:
+            return None
+        now = utcnow()
+        cached = self._pdf_links.get(bill["id"])
+        if cached and now - cached[0] < BILL_PDF_RENEW:
+            return cached[1]
+        path = signed_bill_pdf_path(
+            self.hass,
+            self.coordinator.config_entry.entry_id,
+            self._account_number,
+            bill["id"],
+        )
+        self._pdf_links[bill["id"]] = (now, path)
+        return path
+
+    @property
+    def native_value(self) -> float | None:
+        bill = self._latest()
+        return bill.get("amount") if bill else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        bill = self._latest() or {}
+        supply = (
+            _bill_supply(self.coordinator, self._account_number, self._commodity) or {}
+        )
+        attributes = {key: bill.get(key) for key in _BILL_ATTRIBUTES}
+        attributes["pdf_url"] = self._pdf_url(bill)
+        recent = supply.get("recent") or []
+        attributes["recent_bills"] = [
+            {
+                **{key: item.get(key) for key in _RECENT_BILL_ATTRIBUTES},
+                "pdf_url": self._pdf_url(item),
+            }
+            for item in recent
+        ]
+        # Forget the links of bills no longer listed.
+        listed = {item["id"] for item in recent} | {bill.get("id")}
+        for bill_id in set(self._pdf_links) - listed:
+            del self._pdf_links[bill_id]
+        return attributes
+
+
+class OctopusAmountToPaySensor(OctopusCoordinatorEntity, SensorEntity):
+    """What is left to pay on the bills of a supply, with the next due date."""
+
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = "€"
+    _attr_icon = "mdi:cash-clock"
+
+    def __init__(self, account_number, coordinator, commodity: str) -> None:
+        super().__init__(account_number, coordinator)
+        self._commodity = commodity
+        self._attr_translation_key = f"{commodity}_amount_to_pay"
+        self._attr_unique_id = f"octopus_{account_number}_{commodity}_amount_to_pay"
+
+    @property
+    def native_value(self) -> float | None:
+        supply = _bill_supply(self.coordinator, self._account_number, self._commodity)
+        return (supply or {}).get("amount_to_pay")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        supply = (
+            _bill_supply(self.coordinator, self._account_number, self._commodity) or {}
+        )
+        return {
+            "due_date": supply.get("due_date"),
+            "unpaid_bills": supply.get("unpaid_bills") or [],
         }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 import math
 from typing import Any
@@ -14,15 +14,19 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util.dt import utcnow
 
 from .const import (
+    CONF_MIN_DISPATCH_MINUTES,
     CONF_SMART_CHARGING_DISCOUNT,
+    DEFAULT_MIN_DISPATCH_MINUTES,
     DEFAULT_SMART_CHARGING_DISCOUNT,
     DOMAIN,
     UPDATE_BACKOFF_MAX,
     UPDATE_INTERVAL,
 )
 from .data_processor import process_api_data
+from .dispatch_history import DispatchHistory, filter_short_dispatches
 from .history import HistorySync
 from .octopus_energy_it import OctopusEnergyIT
 from .statistics import StatisticsImporter
@@ -33,6 +37,8 @@ _LOGGER = logging.getLogger(__name__)
 PUBLIC_PRODUCTS_UPDATE_INTERVAL = timedelta(hours=1)
 PUBLIC_PRODUCTS_RETRY_DELAY = 5 * 60  # seconds — used with async_call_later
 PUBLIC_DEVICE_IDENTIFIER = "octopus_public_tariffs"
+# A smart device's lost connection must last this long before a repair is raised.
+LOST_CONNECTION_GRACE = timedelta(hours=1)
 
 
 @dataclass
@@ -70,29 +76,61 @@ def update_electricity_tariff_issue(
         )
 
 
-def update_device_reauth_issues(
-    hass: HomeAssistant, devices: list[dict[str, Any]] | None
-) -> None:
-    """Raise a repair for each smart device whose link must be re-authorised.
+def _device_link_issue_key(
+    device: dict[str, Any],
+    lost_since: dict[str, datetime],
+    now: datetime,
+) -> str | None:
+    """Return the repair translation key for a device, or None if its link is fine.
 
-    Kraken sets ``reAuthenticationState.isEligible`` when the connection to
-    the vehicle or charger maker has expired; it can only be renewed in the
-    Octopus app, so the repair is informational.
+    The link state is ``status.currentState``. ``reAuthenticationState.isEligible``
+    only says whether the device *supports* re-authentication, so it picks the
+    advice (re-link in the app, or remove and re-add) and never raises a repair
+    by itself. A lost connection can be temporary and fix itself, so it raises
+    a repair only once it has lasted ``LOST_CONNECTION_GRACE``.
+    """
+    device_id = device["id"]
+    state = (device.get("status") or {}).get("currentState")
+    if state != "LOST_CONNECTION":
+        lost_since.pop(device_id, None)
+    if state in ("PENDING_RETIREMENT", "RETIRED"):
+        return "device_retired"
+    if state == "LOST_CONNECTION":
+        since = lost_since.setdefault(device_id, now)
+        if now - since < LOST_CONNECTION_GRACE:
+            return None
+    elif state != "AUTHENTICATION_FAILED":
+        return None
+    if (device.get("reAuthenticationState") or {}).get("isEligible"):
+        return "device_reauthentication_required"
+    return "device_readd_required"
+
+
+def update_device_reauth_issues(
+    hass: HomeAssistant,
+    devices: list[dict[str, Any]] | None,
+    lost_since: dict[str, datetime],
+    now: datetime,
+) -> None:
+    """Raise or clear the repair for each smart device whose link is broken.
+
+    *lost_since* maps a device ID to when its connection was first seen lost;
+    the caller keeps it between updates. The repair is informational: a link
+    can only be renewed in the Octopus app.
     """
     for device in devices or []:
         device_id = device.get("id")
         if not device_id:
             continue
         issue_id = f"device_reauthentication_{device_id}"
-        state = device.get("reAuthenticationState") or {}
-        if state.get("isEligible"):
+        if key := _device_link_issue_key(device, lost_since, now):
             ir.async_create_issue(
                 hass,
                 DOMAIN,
                 issue_id,
                 is_fixable=False,
                 severity=ir.IssueSeverity.WARNING,
-                translation_key="device_reauthentication_required",
+                translation_key=key,
                 translation_placeholders={"device": device.get("name") or device_id},
             )
         else:
@@ -124,6 +162,9 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
         self.public_products_coordinator = public_products_coordinator
         self.statistics = StatisticsImporter(hass)
         self.history = HistorySync(hass, entry.entry_id, api, self.statistics)
+        self.dispatch_history = DispatchHistory(hass, entry.entry_id)
+        # When each smart device was first seen with a lost connection.
+        self._lost_connection_since: dict[str, datetime] = {}
         self._failed_updates = 0
 
     def _back_off(self) -> None:
@@ -161,6 +202,16 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
             options.get(CONF_SMART_CHARGING_DISCOUNT, DEFAULT_SMART_CHARGING_DISCOUNT)
         )
 
+    @property
+    def min_dispatch_duration(self) -> timedelta:
+        """Return the shortest planned dispatch the sensors take into account."""
+        options = self.config_entry.options if self.config_entry else {}
+        return timedelta(
+            minutes=float(
+                options.get(CONF_MIN_DISPATCH_MINUTES, DEFAULT_MIN_DISPATCH_MINUTES)
+            )
+        )
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data for all accounts; failing accounts are skipped."""
         if self.public_products_coordinator.data is None:
@@ -176,6 +227,13 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
                         "Failed to fetch data for account %s", account_number
                     )
                     continue
+                planned = account_data.get("plannedDispatches") or []
+                # The history keeps every dispatch; the sensors only those
+                # at least as long as the configured minimum.
+                self.dispatch_history.record(planned, utcnow())
+                account_data["plannedDispatches"] = filter_short_dispatches(
+                    planned, self.min_dispatch_duration
+                )
                 processed = await process_api_data(
                     account_data, account_number, self.api, available_products
                 )
@@ -190,11 +248,14 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
                 processed[account_number].get("has_electricity_tariff", False),
             )
             update_device_reauth_issues(
-                self.hass, processed[account_number].get("devices")
+                self.hass,
+                processed[account_number].get("devices"),
+                self._lost_connection_since,
+                utcnow(),
             )
             try:
-                # Charging only: reading statistics are written by HistorySync.
-                await self.statistics.async_import_account_charging(
+                # Reading statistics are written by HistorySync, not here.
+                await self.statistics.async_import_account_polled(
                     account_number,
                     processed[account_number],
                     smart_charging_discount=self.smart_charging_discount / 100,
@@ -202,7 +263,7 @@ class OctopusEnergyITDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]
             except Exception:
                 # Statistics are a best-effort extra: never fail the update.
                 _LOGGER.exception(
-                    "Failed to import charging statistics for account %s",
+                    "Failed to import statistics for account %s",
                     account_number,
                 )
         try:

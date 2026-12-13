@@ -189,6 +189,18 @@ async def test_pages_are_checkpointed_and_imported_only_when_complete(env):
     assert len(payload["electricity_readings"]) == 2
 
 
+async def test_import_payload_carries_daily_data_so_cost_has_one_writer(env):
+    daily = [{"start": "2026-11-23T00:00:00+01:00", "bands": {"F1": 1.0}}]
+    products = [{"validFrom": "2024-12-02T00:00:00+01:00"}]
+    accounts = {
+        ACCOUNT: {**ACCOUNTS[ACCOUNT], "electricity_daily": daily, "products": products}
+    }
+    await env.new_sync().async_refresh(accounts)
+    payload = env.importer.async_import_account.await_args.args[1]
+    assert payload["electricity_daily"] == daily
+    assert payload["products"] == products
+
+
 async def test_restart_resumes_saved_page_instead_of_restarting_backfill(env):
     env.api.fetch_readings_page.side_effect = [
         ([_reading(23, 100)], "page-2"),

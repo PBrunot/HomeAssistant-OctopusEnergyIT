@@ -13,6 +13,7 @@ import time
 
 import aiohttp
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.util.dt import as_utc, parse_datetime
 import jwt
 
 from .const import (
@@ -61,6 +62,7 @@ query ComprehensiveDataQuery($accountNumber: String!) {
       electricitySupplyPoints {
         id
         pod
+        distributorPhoneNumber
         status
         enrolmentStatus
         enrolmentStartDate
@@ -358,6 +360,62 @@ query ElectricityMeasurements(
 }
 """
 
+# Daily electricity consumption split into the F1/F2/F3 time bands. Kraken
+# Italy supports no finer interval (KT-CT-4710) and publishes a day about two
+# days later. A page can hold the whole history; one year is read at a time.
+ELECTRICITY_DAILY_QUERY = """
+query ElectricityDaily(
+  $propertyId: ID!
+  $pod: String!
+  $startOn: Date
+  $first: Int
+  $after: String
+) {
+  property(id: $propertyId) {
+    measurements(
+      startOn: $startOn
+      first: $first
+      after: $after
+      utilityFilters: [
+        {
+          electricityFilters: {
+            marketSupplyPointId: $pod
+            readingFrequencyType: DAY_INTERVAL
+            readingDirection: CONSUMPTION
+          }
+        }
+      ]
+    ) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      edges {
+        node {
+          value
+          ... on IntervalMeasurementType {
+            startAt
+            endAt
+          }
+          metaData {
+            statistics {
+              label
+              value
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+DAILY_PAGE = 366
+DAILY_MAX_PAGES = 10
+# After the history, each refresh reads only the latest days: a day can be
+# published late or corrected.
+DAILY_RECENT_DAYS = 14
+TIME_BANDS = ("F1", "F2", "F3")
+
 
 # Query to get vehicle device details with preference settings
 VEHICLE_DETAILS_QUERY = """
@@ -555,12 +613,118 @@ query RateLimitInfo {
 """
 
 
+# Bills of an account, newest first. Italian bills are PeriodBasedDocumentType
+# (one per supply and month); the other types are read for older accounts.
+# ``openingBalance``/``closingBalance`` are left out on purpose: on some
+# period-based documents they fail with KT-CT-7899, which nulls the whole bill.
+BILL_TRANSACTION_FIELDS = """
+__typename
+postedDate
+title
+reasonCode
+amounts { net tax gross }
+... on BillCharge {
+  consumption { startDate endDate quantity unit usageCost supplyCharge }
+}
+"""
+
+BILLS_QUERY = f"""
+query Bills($accountNumber: String!, $first: Int!, $after: String) {{
+  account(accountNumber: $accountNumber) {{
+    bills(
+      first: $first
+      after: $after
+      orderBy: ISSUED_DATE_DESC
+      includeBillsWithoutPDF: true
+      includeHistoricStatements: true
+      includeInvoices: true
+    ) {{
+      pageInfo {{ hasNextPage endCursor }}
+      edges {{
+        node {{
+          __typename
+          id
+          billType
+          fromDate
+          toDate
+          issuedDate
+          attachments {{ edges {{ node {{ filename }} }} }}
+          ... on PeriodBasedDocumentType {{
+            identifier
+            isAnnulled
+            totalCharges {{ grossTotal taxTotal }}
+            totalCredits {{ grossTotal }}
+            documentDebtPosition {{ dueDate expectedAmount remainingAmount }}
+            transactions(first: 50) {{
+              edges {{ node {{ {BILL_TRANSACTION_FIELDS} }} }}
+            }}
+          }}
+          ... on StatementType {{
+            paymentDueDate
+            totalCharges {{ grossTotal taxTotal }}
+            totalCredits {{ grossTotal }}
+          }}
+          ... on InvoiceType {{
+            invoiceIdentifier: identifier
+            isAnnulled
+            totalCharges {{ grossTotal taxTotal }}
+            totalCredits {{ grossTotal }}
+          }}
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+
+BILL_ATTACHMENTS_QUERY = """
+query BillAttachments($accountNumber: String!, $billId: ID!, $billType: BillTypeEnum) {
+  account(accountNumber: $accountNumber) {
+    bill(id: $billId, billType: $billType) {
+      id
+      attachments {
+        edges {
+          node {
+            filename
+            temporaryUrl
+            temporaryUrlExpiresAt
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+# Bills are monthly: read them again at most this often.
+BILLS_REFRESH = 6 * 60 * 60  # seconds
+BILLS_PAGE = 20
+BILLS_MAX_PAGES = 10
+
+
 def round_up_to_half_hour(moment: datetime) -> datetime:
     """Round *moment* up to the next :00 or :30 (Kraken rejects other boost end times)."""
     aligned = moment.replace(second=0, microsecond=0)
     if aligned.minute % 30 or aligned != moment:
         aligned += timedelta(minutes=30 - aligned.minute % 30)
     return aligned
+
+
+def mutation_result(response: dict, field: str) -> dict | None:
+    """Return the object a successful mutation answered with, else ``None``.
+
+    Kraken answers a failed mutation with ``data: {field: null}`` and
+    ``errors`` (since 2026-09), or with ``data: null``: both mean failure.
+    """
+    if response.get("errors"):
+        return None
+    result = (response.get("data") or {}).get(field)
+    return result if isinstance(result, dict) else None
+
+
+def _parse_day(value: str) -> datetime:
+    parsed = as_utc(parse_datetime(value)) if value else None
+    return parsed or datetime.min.replace(tzinfo=UTC)
 
 
 class OctopusEnergyITError(Exception):
@@ -876,6 +1040,12 @@ class OctopusEnergyIT:
         self._charging_sessions: dict[str, tuple[float, list[dict]]] = {}
         # devices whose whole session history was read in this run
         self._sessions_backfilled: set[str] = set()
+        # account_number -> (fetched_at timestamp, raw bills, newest first)
+        self._bills: dict[str, tuple[float, list[dict]]] = {}
+        # POD -> (fetched_at timestamp, {startAt: day}) of daily band consumption
+        self._daily: dict[str, tuple[float, dict[str, dict]]] = {}
+        # (kind, key) -> time of the last successful fetch, for diagnostics
+        self._fetched_at: dict[tuple[str, str], datetime] = {}
         # HTTP status of the last request that failed with a plain 4xx response
         self._last_http_error: int | None = None
         # time.monotonic() before which login() does not contact the API
@@ -1089,7 +1259,9 @@ class OctopusEnergyIT:
             await asyncio.sleep(delay)
             return False, False, next_delay
 
-        if "data" in response and "obtainKrakenToken" in response["data"]:
+        if isinstance(response.get("data"), dict) and (
+            "obtainKrakenToken" in response["data"]
+        ):
             if self._store_token_data(response["data"]["obtainKrakenToken"]):
                 return True, False, next_delay
             _LOGGER.error(
@@ -1337,6 +1509,7 @@ class OctopusEnergyIT:
                             "Extracted %d gas products from account data",
                             len(gas_products),
                         )
+                    self._mark_fetched("account", account_number)
                     self._account_cache[account_number] = (
                         now,
                         {
@@ -1809,7 +1982,11 @@ class OctopusEnergyIT:
             )
             return None
 
-        return response.get("data", {}).get("updateDeviceSmartControl", {}).get("id")
+        result = mutation_result(response, "updateDeviceSmartControl")
+        if result is None:
+            _LOGGER.error("No result changing device suspension for %s", device_id)
+            return None
+        return result.get("id")
 
     async def set_device_preferences(
         self,
@@ -1895,6 +2072,9 @@ class OctopusEnergyIT:
             )
             return False
 
+        if mutation_result(response, "setDevicePreferences") is None:
+            _LOGGER.error("No result setting device preferences for %s", device_id)
+            return False
         return True
 
     async def get_vehicle_devices(self, account_number: str):
@@ -2021,12 +2201,28 @@ class OctopusEnergyIT:
             )
             return None
 
-        result = response.get("data", {}).get("updateBoostCharge")
+        result = mutation_result(response, "updateBoostCharge")
         if result is None:
             _LOGGER.error("No result from updateBoostCharge for device %s", device_id)
             return None
 
         return result.get("id")
+
+    def _mark_fetched(self, kind: str, key: str) -> None:
+        self._fetched_at[(kind, key)] = datetime.now(UTC)
+
+    def last_fetched(self, kind: str, *keys: str | None) -> datetime | None:
+        """Return the latest successful fetch of *kind* for any of *keys*.
+
+        Kinds: ``account`` and ``bills`` (account number), ``readings`` (POD
+        or PDR), ``charging_sessions`` (account number).
+        """
+        times = [
+            self._fetched_at[(kind, key)]
+            for key in keys
+            if key and (kind, key) in self._fetched_at
+        ]
+        return max(times, default=None)
 
     def _cached_readings(self, key: tuple) -> list[dict] | None:
         cached = self._readings_cache.get(key)
@@ -2037,7 +2233,87 @@ class OctopusEnergyIT:
     def _store_readings(self, key: tuple, readings: list[dict]) -> list[dict]:
         if readings:  # never cache an empty or failed answer
             self._readings_cache[key] = (datetime.now(UTC).timestamp(), readings)
+            self._mark_fetched("readings", key[2])
         return readings
+
+    async def fetch_electricity_daily(self, property_id: str, pod: str) -> list[dict]:
+        """Return the daily consumption per time band, oldest first.
+
+        Cached ``READINGS_REFRESH``. The first successful call reads the whole
+        history; later calls the last ``DAILY_RECENT_DAYS`` days, merged into
+        it. Each day is ``{"start", "end", "total", "bands": {"F1": kWh, ...}}``.
+        On an error the days already read are returned.
+        """
+        now = datetime.now(UTC).timestamp()
+        cached = self._daily.get(pod)
+        if cached and now - cached[0] < READINGS_REFRESH:
+            return list(cached[1].values())
+
+        days = dict(cached[1]) if cached else {}
+        start_on = None
+        if cached:
+            start_on = (
+                datetime.now(UTC).date() - timedelta(days=DAILY_RECENT_DAYS)
+            ).isoformat()
+        after = None
+        complete = False
+        for _page in range(DAILY_MAX_PAGES if cached is None else 1):
+            response = await self._execute_graphql(
+                ELECTRICITY_DAILY_QUERY,
+                variables={
+                    "propertyId": property_id,
+                    "pod": pod,
+                    "startOn": start_on,
+                    "first": DAILY_PAGE,
+                    "after": after,
+                },
+            )
+            connection = (
+                ((response or {}).get("data") or {}).get("property") or {}
+            ).get("measurements")
+            if not isinstance(connection, dict) or (response or {}).get("errors"):
+                _LOGGER.debug(
+                    "No daily consumption for %s: %s",
+                    pod,
+                    (response or {}).get("errors"),
+                )
+                break
+            for edge in connection.get("edges") or []:
+                if day := self._daily_entry((edge or {}).get("node")):
+                    days[day["start"]] = day
+            page = connection.get("pageInfo") or {}
+            if not page.get("hasNextPage") or not page.get("endCursor"):
+                complete = True
+                break
+            after = page["endCursor"]
+
+        ordered = dict(sorted(days.items(), key=lambda item: _parse_day(item[0])))
+        if complete or cached:
+            # A failed history read is retried at the next refresh.
+            self._daily[pod] = (now, ordered)
+        return list(ordered.values())
+
+    @staticmethod
+    def _daily_entry(node: dict | None) -> dict | None:
+        if not isinstance(node, dict) or not node.get("startAt"):
+            return None
+        try:
+            total = float(node.get("value"))
+            bands = {
+                stat["label"]: float(stat["value"])
+                for stat in (node.get("metaData") or {}).get("statistics") or []
+                if stat
+                and stat.get("label") in TIME_BANDS
+                and stat.get("value") is not None
+            }
+        except (TypeError, ValueError):
+            return None
+        return {
+            "start": node["startAt"],
+            "end": node.get("endAt"),
+            "total": total,
+            "bands": bands,
+        }
 
     async def fetch_gas_meter_readings(
         self,
@@ -2402,6 +2678,7 @@ class OctopusEnergyIT:
             self._sessions_backfilled.add(device_id)
         sessions = [self._flatten_charging_session(node) for node in nodes]
         self._charging_sessions[device_id] = (now, sessions)
+        self._mark_fetched("charging_sessions", account_number)
         return sessions
 
     @staticmethod
@@ -2433,6 +2710,101 @@ class OctopusEnergyIT:
             "soc_change": cls.to_float_or_none(node.get("stateOfChargeChange")),
             "soc_final": cls.to_float_or_none(node.get("stateOfChargeFinal")),
         }
+
+    async def fetch_bills(self, account_number: str) -> list[dict] | None:
+        """Return every bill of an account, newest first (cached ``BILLS_REFRESH``).
+
+        The whole history is read in pages each time: it is a few requests
+        every few hours, and Octopus re-bills past months. On an error the
+        cached bills are returned (None if there are none) and the request is
+        retried after ``READINGS_REFRESH``.
+        """
+        now = datetime.now(UTC).timestamp()
+        cached = self._bills.get(account_number)
+        if cached and now - cached[0] < BILLS_REFRESH:
+            return cached[1]
+
+        bills: list[dict] = []
+        after = None
+        for _page in range(BILLS_MAX_PAGES):
+            response = await self._execute_graphql(
+                BILLS_QUERY,
+                variables={
+                    "accountNumber": account_number,
+                    "first": BILLS_PAGE,
+                    "after": after,
+                },
+            )
+            connection = (
+                ((response or {}).get("data") or {}).get("account") or {}
+            ).get("bills")
+            if not isinstance(connection, dict):
+                _LOGGER.warning(
+                    "Could not read the bills of account %s: %s",
+                    account_number,
+                    (response or {}).get("errors"),
+                )
+                retry_at = now - BILLS_REFRESH + READINGS_REFRESH
+                if cached:
+                    self._bills[account_number] = (retry_at, cached[1])
+                    return cached[1]
+                return None
+            if response.get("errors"):
+                # A single malformed bill comes back as null with an error;
+                # keep the others.
+                _LOGGER.debug(
+                    "Partial errors reading bills of %s: %s",
+                    account_number,
+                    response["errors"][:3],
+                )
+            bills.extend(
+                edge["node"]
+                for edge in connection.get("edges") or []
+                if edge and edge.get("node")
+            )
+            page = connection.get("pageInfo") or {}
+            if not page.get("hasNextPage") or not page.get("endCursor"):
+                break
+            after = page["endCursor"]
+
+        self._bills[account_number] = (now, bills)
+        self._mark_fetched("bills", account_number)
+        return bills
+
+    async def fetch_bill_attachment(
+        self, account_number: str, bill_id: str, bill_type: str | None = None
+    ) -> dict | None:
+        """Return the PDF of a bill: ``filename``, ``url`` and ``expires_at``.
+
+        The URL is generated by Octopus at each request and stays valid for a
+        short time (about an hour). Returns None when the bill has no PDF.
+        """
+        response = await self._execute_graphql(
+            BILL_ATTACHMENTS_QUERY,
+            variables={
+                "accountNumber": account_number,
+                "billId": bill_id,
+                "billType": bill_type or None,
+            },
+        )
+        if not isinstance(response, dict):
+            raise OctopusEnergyITConnectionError("Bill could not be read")
+        bill = ((response.get("data") or {}).get("account") or {}).get("bill")
+        if not bill and response.get("errors"):
+            first = response["errors"][0] or {}
+            raise OctopusEnergyITRequestError(
+                (first.get("extensions") or {}).get("errorCode"),
+                first.get("message") or "Bill could not be read",
+            )
+        for edge in ((bill or {}).get("attachments") or {}).get("edges") or []:
+            node = (edge or {}).get("node") or {}
+            if node.get("temporaryUrl"):
+                return {
+                    "filename": node.get("filename"),
+                    "url": node["temporaryUrl"],
+                    "expires_at": node.get("temporaryUrlExpiresAt"),
+                }
+        return None
 
     async def submit_gas_self_reading(
         self, pdr: str, consumption_value: int, reading_date: date | None = None

@@ -15,7 +15,10 @@ from custom_components.octopus_energy_it import statistics as stats_mod
 from custom_components.octopus_energy_it.statistics import (
     Cursor,
     StatisticsImporter,
+    band_prices,
     collapse_to_midnight,
+    daily_band_amounts,
+    daily_costs,
     hourly_rows,
     period_rows,
     power_factor_rows,
@@ -758,3 +761,236 @@ class TestChargingStatistics:
             "A-1", account, smart_charging_discount=0.3
         )
         assert recorder.added == []
+
+
+class TestBilledStatistics:
+    MONTHS = [
+        {"month": "2026-09-01", "consumption": 0.0, "cost": 13.32},
+        {"month": "2026-10-01", "consumption": 2.0, "cost": 15.0},
+        {"month": "2026-11-01", "consumption": 9.0, "cost": 19.01},
+    ]
+
+    def test_monthly_rows_start_on_local_first_day(self):
+        rows = stats_mod.monthly_rows(self.MONTHS, "cost")
+        assert [row["start"] for row in rows] == [
+            _local_midnight(2026, 9, 1),
+            _local_midnight(2026, 10, 1),
+            _local_midnight(2026, 11, 1),
+        ]
+        assert [row["state"] for row in rows] == [13.32, 15.0, 19.01]
+        assert [row["sum"] for row in rows] == [13.32, 28.32, 47.33]
+
+    def test_monthly_rows_skip_missing_values(self):
+        months = [{"month": "2026-09-01", "cost": None}, {"month": None, "cost": 1}]
+        assert stats_mod.monthly_rows(months, "cost") == []
+
+    async def test_imports_billed_consumption_and_cost_once(self, recorder):
+        importer = StatisticsImporter(_hass())
+        account = {"bills": {"gas": {"monthly": self.MONTHS}}}
+        await importer.async_import_account("A-1", account)
+
+        (cons_meta, cons_rows), (cost_meta, cost_rows) = recorder.added
+        assert (
+            cons_meta["statistic_id"] == "octopus_energy_it:a_1_gas_billed_consumption"
+        )
+        assert cons_meta["unit_of_measurement"] == "m³"
+        assert cons_meta["unit_class"] == "volume"
+        assert cons_rows[-1]["sum"] == 11.0
+        assert cost_meta["statistic_id"] == "octopus_energy_it:a_1_gas_billed_cost"
+        assert cost_meta["unit_of_measurement"] == "EUR"
+        assert cost_rows[-1]["sum"] == 47.33
+
+        # Unchanged bills: nothing is written again.
+        await importer.async_import_account("A-1", account)
+        assert len(recorder.added) == 2
+
+        # A re-billed month rewrites the whole series.
+        rebilled = [dict(m) for m in self.MONTHS]
+        rebilled[1]["cost"] = 16.0
+        await importer.async_import_account(
+            "A-1", {"bills": {"gas": {"monthly": rebilled}}}
+        )
+        assert len(recorder.added) == 3
+        _meta, rows = recorder.added[-1]
+        assert [row["sum"] for row in rows] == [13.32, 29.32, 48.33]
+
+    async def test_electricity_billed_series_in_kwh(self, recorder):
+        months = [{"month": "2026-10-01", "consumption": 499.0, "cost": 119.63}]
+        await StatisticsImporter(_hass()).async_import_account(
+            "A-1", {"bills": {"electricity": {"monthly": months}}}
+        )
+        (cons_meta, _), (cost_meta, _) = recorder.added
+        assert cons_meta["unit_of_measurement"] == "kWh"
+        assert cons_meta["unit_class"] == "energy"
+        assert (
+            cost_meta["statistic_id"] == "octopus_energy_it:a_1_electricity_billed_cost"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Daily consumption per time band (issue #41)
+# ---------------------------------------------------------------------------
+
+
+def _day(day, f1, f2, f3, month=11):
+    start = datetime(2026, month, day, tzinfo=ROME)
+    return {
+        "start": start.isoformat(),
+        "end": None,
+        "total": f1 + f2 + f3,
+        "bands": {"F1": f1, "F2": f2, "F3": f3},
+    }
+
+
+def _product(valid_from, base, f2=None, f3=None, valid_to=None, kind="FIXED"):
+    return {
+        "validFrom": valid_from,
+        "validTo": valid_to,
+        "productType": kind,
+        "pricing": {"base": base, "f2": f2, "f3": f3},
+    }
+
+
+DAYS = [_day(1, 10.0, 2.0, 3.0), _day(2, 0.0, 4.0, 6.0)]
+
+
+class TestDailyBands:
+    def test_band_amounts_keyed_by_local_day(self):
+        assert daily_band_amounts(DAYS, "F2") == {
+            _local_midnight(2026, 11, 1): 2.0,
+            _local_midnight(2026, 11, 2): 4.0,
+        }
+
+    def test_single_rate_price_applies_to_every_band(self):
+        products = [_product("2024-12-02T00:00:00+01:00", 0.2)]
+        prices = band_prices(products, _local_midnight(2026, 11, 1))
+        assert prices == {"F1": 0.2, "F2": 0.2, "F3": 0.2}
+
+    def test_time_of_use_prices(self):
+        products = [_product("2024-12-02T00:00:00+01:00", 0.3, f2=0.2, f3=0.1)]
+        costs = daily_costs(DAYS, products)
+        assert costs[_local_midnight(2026, 11, 1)] == pytest.approx(
+            10 * 0.3 + 2 * 0.2 + 3 * 0.1
+        )
+
+    def test_each_day_uses_the_product_valid_that_day(self):
+        products = [
+            _product(
+                "2025-01-01T00:00:00+01:00", 0.5, valid_to="2026-11-02T00:00:00+01:00"
+            ),
+            _product("2026-11-02T00:00:00+01:00", 0.1),
+        ]
+        costs = daily_costs(DAYS, products)
+        assert costs[_local_midnight(2026, 11, 1)] == pytest.approx(15 * 0.5)
+        assert costs[_local_midnight(2026, 11, 2)] == pytest.approx(10 * 0.1)
+
+    def test_indexed_or_missing_product_has_no_cost(self):
+        flex = [_product("2024-12-02T00:00:00+01:00", 0.0088, kind="VARIABLE")]
+        assert daily_costs(DAYS, flex) == {}
+        later = [_product("2026-11-02T00:00:00+01:00", 0.1)]
+        assert list(daily_costs(DAYS, later)) == [_local_midnight(2026, 11, 2)]
+
+    async def test_imports_bands_and_cost_from_daily_data(self, recorder):
+        account = {
+            # Readings still feed the consumption series; the cost now comes
+            # from the daily bands, even for a time-of-use tariff.
+            "electricity_readings": _electricity(100.0, 110.0),
+            "electricity_consumption_charge": 0.3,
+            "current_electricity_product": {"isTimeOfUse": True},
+            "electricity_daily": DAYS,
+            "products": [_product("2024-12-02T00:00:00+01:00", 0.3, 0.2, 0.1)],
+        }
+        await StatisticsImporter(_hass()).async_import_account("A-1", account)
+
+        written = {meta["statistic_id"]: rows for meta, rows in recorder.added}
+        assert list(written) == [
+            "octopus_energy_it:a_1_electricity_consumption",
+            "octopus_energy_it:a_1_electricity_consumption_f1",
+            "octopus_energy_it:a_1_electricity_consumption_f2",
+            "octopus_energy_it:a_1_electricity_consumption_f3",
+            "octopus_energy_it:a_1_electricity_cost",
+        ]
+        assert [
+            r["sum"]
+            for r in written["octopus_energy_it:a_1_electricity_consumption_f3"]
+        ] == [3.0, 9.0]
+        assert [
+            r["sum"] for r in written["octopus_energy_it:a_1_electricity_cost"]
+        ] == [
+            pytest.approx(3.7),
+            pytest.approx(3.7 + 0.8 + 0.6),
+        ]
+
+    async def test_daily_import_resumes_after_cursor(self, recorder):
+        stat_id = "octopus_energy_it:a_1_electricity_consumption_f1"
+        recorder.last = {
+            stat_id: [{"start": _local_midnight(2026, 11, 1).timestamp(), "sum": 50.0}]
+        }
+        importer = StatisticsImporter(_hass())
+        await importer.async_import_daily("A-1", [*DAYS, _day(3, 1.0, 0.0, 0.0)], [])
+        rows = next(r for m, r in recorder.added if m["statistic_id"] == stat_id)
+        assert [r["sum"] for r in rows] == [50.0, 51.0]
+
+    async def test_daily_data_is_the_only_writer_of_the_cost(self, recorder):
+        # A single-rate tariff has a flat price too: with daily data the
+        # readings must not write the cost a second time.
+        account = {
+            "electricity_readings": _electricity(100.0, 110.0, 125.0),
+            "electricity_consumption_charge": 0.2,
+            "current_electricity_product": {"isTimeOfUse": False},
+            "electricity_daily": DAYS,
+            "products": [_product("2024-12-02T00:00:00+01:00", 0.2)],
+        }
+        await StatisticsImporter(_hass()).async_import_account("A-1", account)
+
+        cost = [
+            rows
+            for meta, rows in recorder.added
+            if meta["statistic_id"] == "octopus_energy_it:a_1_electricity_cost"
+        ]
+        assert len(cost) == 1
+        assert [row["sum"] for row in cost[0]] == [
+            pytest.approx(15 * 0.2),
+            pytest.approx(25 * 0.2),
+        ]
+
+    async def test_polled_import_leaves_reading_statistics_alone(self, recorder):
+        account = {
+            "electricity_readings": _electricity(100.0, 110.0, 125.0),
+            "gas_readings": [
+                {"readingDate": "2026-11-01", "value": 10.0},
+                {"readingDate": "2026-11-03", "value": 12.0},
+            ],
+            "electricity_consumption_charge": 0.2,
+            "current_electricity_product": {"isTimeOfUse": False},
+            "electricity_daily": DAYS,
+            "products": [_product("2024-12-02T00:00:00+01:00", 0.2)],
+        }
+        await StatisticsImporter(_hass()).async_import_account_polled("A-1", account)
+
+        assert [meta["statistic_id"] for meta, _rows in recorder.added] == [
+            "octopus_energy_it:a_1_electricity_consumption_f1",
+            "octopus_energy_it:a_1_electricity_consumption_f2",
+            "octopus_energy_it:a_1_electricity_consumption_f3",
+            "octopus_energy_it:a_1_electricity_cost",
+        ]
+
+    async def test_polled_import_without_daily_data_writes_no_cost(self, recorder):
+        account = {
+            "electricity_readings": _electricity(100.0, 110.0, 125.0),
+            "electricity_consumption_charge": 0.2,
+            "current_electricity_product": {"isTimeOfUse": False},
+        }
+        await StatisticsImporter(_hass()).async_import_account_polled("A-1", account)
+        assert recorder.added == []
+
+
+def test_flat_price_ignores_indexed_tariffs():
+    account = {
+        "electricity_consumption_charge": 0.0088,
+        "current_electricity_product": {
+            "isTimeOfUse": False,
+            "productType": "VARIABLE",
+        },
+    }
+    assert stats_mod._flat_electricity_price(account) is None

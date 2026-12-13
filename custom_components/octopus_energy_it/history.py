@@ -258,6 +258,10 @@ class HistorySync:
                     "electricity_consumption_charge": account.get(
                         "electricity_consumption_charge"
                     ),
+                    # With daily consumption per band the cost statistic is
+                    # written from it, not from these readings.
+                    "electricity_daily": account.get("electricity_daily"),
+                    "products": account.get("products"),
                 }
             else:
                 payload["gas_readings"] = combined

@@ -8,6 +8,8 @@ from typing import Any
 
 from homeassistant.util.dt import as_utc, parse_datetime, utcnow
 
+from .bills import process_bills
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -268,6 +270,11 @@ async def process_api_data(  # noqa: C901 - sequential extraction steps
     result_data[account_number]["heat_balance"] = heat_balance_eur
     result_data[account_number]["other_ledgers"] = other_ledgers
 
+    # Bills, per supply (cached for hours by the API client).
+    result_data[account_number]["bills"] = process_bills(
+        await api.fetch_bills(account_number)
+    )
+
     _LOGGER.debug(
         "Processed %d ledgers for account %s: elec=%.2f, gas=%.2f, heat=%.2f, other=%d",
         len(ledgers),
@@ -353,6 +360,9 @@ async def process_api_data(  # noqa: C901 - sequential extraction steps
         )
         if latest_entry is not None:
             result_data[account_number]["electricity_last_reading"] = latest_entry
+        result_data[account_number][
+            "electricity_daily"
+        ] = await api.fetch_electricity_daily(electricity_property_id, electricity_pod)
 
     # Extract gas supply point
     gas_property_id = None
@@ -476,6 +486,14 @@ async def process_api_data(  # noqa: C901 - sequential extraction steps
     result_data[account_number]["current_end"] = current_end
     result_data[account_number]["next_start"] = next_start
     result_data[account_number]["next_end"] = next_end
+
+    # When each kind of data was last read successfully, for diagnostics.
+    result_data[account_number]["last_updated"] = {
+        "account": api.last_fetched("account", account_number),
+        "readings": api.last_fetched("readings", electricity_pod, gas_pdr),
+        "bills": api.last_fetched("bills", account_number),
+        "charging_sessions": api.last_fetched("charging_sessions", account_number),
+    }
 
     # Electricity products
     products = data.get("products") or []

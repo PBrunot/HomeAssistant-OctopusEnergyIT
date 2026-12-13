@@ -15,7 +15,10 @@
 | `octopus_energy_it.py` | GraphQL API client — authentication, token refresh, all API calls |
 | `__init__.py` | Integration setup and unload, `CONFIG_SCHEMA`, service registration in `async_setup` |
 | `coordinator.py` | `OctopusEnergyITDataUpdateCoordinator`, shared public-tariffs coordinator, `OctopusEnergyITRuntimeData` |
-| `services.py` | `set_device_preferences` service action |
+| `services.py` | Service actions (device preferences, boost, gas reading, bill PDF) |
+| `bills.py` | Pure processing of the raw bills into per-supply data (latest bill, amount to pay, monthly billed usage) |
+| `bill_pdf.py` | HTTP view behind the signed `pdf_url` link: redirects to a fresh Octopus PDF URL |
+| `event.py` | `new_bill` event entity |
 | `entity.py` | Base entity classes (`OctopusCoordinatorEntity`, `OctopusPublicProductsEntity`, `OctopusDeviceScheduleMixin`) |
 | `config_flow.py` | User credential validation and config flow |
 | `sensor.py` | Prices, balances, meter readings, dispatch info, public tariffs |
@@ -87,6 +90,24 @@ The `TokenManager` class in `octopus_energy_it.py` handles the full token lifecy
 ### Charging statistics
 
 `StatisticsImporter.async_import_charging` (`statistics.py`) books each device's finished sessions as hourly external statistics: smart kWh, boost kWh and, for single-rate tariffs, the estimated saving (smart kWh × energy price × discount). A session's energy is spread over the hours it lasted; a session counts as new when its last hour is after the stored cursor, and any share falling on an already stored hour moves to the next free one. The discount (%) is kept in the entry options (`CONF_SMART_CHARGING_DISCOUNT`, default 30) and set by a `number` entity; there is no update listener, so changing it does not reload the entry.
+
+### Daily consumption per band
+
+`fetch_electricity_daily` reads `measurements` with `DAY_INTERVAL` (one node per local day, `metaData.statistics` holding F1/F2/F3 kWh that add up to `value`). The first successful call per run reads the whole history in pages of 366 days; later calls only the last 14 days, merged by `startAt` (days are published about two days late and can be corrected). `StatisticsImporter.async_import_daily` writes one daily series per band and the `electricity_cost` series: each day's band kWh × the band price of the product valid at the day's start (`band_prices`; a single-rate product prices every band the same). Indexed products (`productType` containing `VARIABLE`) are skipped: their `consumptionCharge` is the spread over PUN. The series has one writer at a time. The coordinator appends the daily rows at every update (`async_import_account_polled`, with the bills and the charging sessions); cursors keep rows already written, so days stored earlier are never rewritten. Only while Octopus returns no daily data does `HistorySync` write the cost, from register readings × the flat price of a single-rate tariff, reconciling the downloaded days like the consumption series; its import payload carries `electricity_daily` so that `async_import_account` can tell.
+
+### Offer comparison
+
+`tariff_comparison.py` (pure) re-prices usage with the public offers: electricity from `electricity_daily` (latest 365 days, per band), gas from the billed `monthly` series (latest 12 months, as Smc). Cost = Σ band kWh × band price (a missing F2/F3 price falls back to F1) + annual standing charge × days / 365. Offers with `productType` containing `VARIABLE` are skipped. `OctopusOfferComparisonSensor` is an account-coordinator entity that also reads `runtime.public_products_coordinator.data`; it does not listen to that coordinator, the 30 s account updates refresh it.
+
+### Dispatch history
+
+`flexPlannedDispatches` returns only dispatches still planned. `DispatchHistory` (`dispatch_history.py`) keeps them per entry in a `Store` (`.storage/octopus_energy_it.<entry_id>.dispatches`), keyed by device and start; end, energy and type follow the latest plan, `first_seen`/`last_seen` record when a dispatch was in the plan. Dispatches older than 7 days (by end) are pruned. The coordinator records the raw plan, then drops dispatches shorter than the `min_dispatch_minutes` option before `process_api_data`, so every dispatch sensor sees the filtered plan. Saves are delayed 60 s and happen only on real changes (`last_seen` alone does not trigger one, so it is approximate across restarts). `async_remove_entry` deletes the file.
+
+### Bills
+
+`fetch_bills` reads `account.bills` (newest first); `bills.process_bills` groups them by supply (from the consumption unit, else the `KE-`/`KG-` number prefix). Italian bills are `PeriodBasedDocumentType`, one per supply and month. A bill's `amount` is charges minus credits; `amount_remaining`/`due_date` come from `documentDebtPosition`. A re-billed month appears as a `BillCredit` (`REVERSED_ACCOUNT_CHARGE`) plus a new `BillCharge` for the old period on a later bill: the bill's own consumption only counts charges inside its period, and the monthly series keeps the most recently posted charge per month. `TELEVISION_FEE*` charges are not energy. `StatisticsImporter.async_import_bills` rewrites the monthly billed series whole, only when its rows changed. `bills.period_comparison` (year to date by today's year; last 12 months ending with the latest billed month) pairs each month with the same month a year before and computes the % changes on pairs only; `unit_price` is Σ`energy_cost` / Σ`consumption` (net `usageCost`, so VAT and fixed fee excluded). The `_previous_year` series are the monthly rows moved forward a year and cut at the current month, so no future statistics are written.
+
+The PDF URL (`attachments.temporaryUrl`; the bill-level `temporaryUrl` is deprecated) expires after about an hour, so the last-bill sensor exposes `pdf_url`, a path to `OctopusBillPdfView` signed with `async_sign_path` for 24 h and re-signed every 12 h (not at every state write, which would change the attribute every 30 s). The view looks the bill up in the coordinator data and redirects to a fresh URL. `recent_bills` and `pdf_url` are unrecorded attributes.
 
 ### Localization and Entities
 
@@ -254,6 +275,8 @@ The integration polls at two speeds:
 | Account, balances, tariffs, contracts | every 15 min (`ACCOUNT_REFRESH`), cached otherwise | `COMPREHENSIVE_QUERY` |
 | Electricity and gas readings | cached 30 min (`READINGS_REFRESH`) | `fetch_electricity_measurements`, `fetch_gas_meter_readings` |
 | Historical electricity/gas readings | one 50-node page per 30 s across accounts/supplies; refresh 30 days every hour (`HISTORY_REFRESH`) after initial 12 months | `HistorySync`, `fetch_readings_page` |
+| Bills (last bill and amount-to-pay sensors, new-bill event, billed statistics) | cached 6 h (`BILLS_REFRESH`), whole history in pages of 20; on an error the cached bills are kept and retried after 30 min | `fetch_bills` |
+| Daily consumption per band (F1/F2/F3 and cost statistics) | cached 30 min (`READINGS_REFRESH`): the last 14 days; the first fetch per run reads the whole history in pages of 366 days | `fetch_electricity_daily` |
 | Charging sessions (last session sensor, charging statistics) | cached 15 min: the latest `CHARGING_SESSION_RECENT` (10); the first fetch per device and run reads the whole history in pages of 50 (max 10) | `fetch_charging_sessions` |
 
 If the full query fails, the last account data is reused; if planned dispatches are rate-limited, the last plan is kept.
@@ -268,6 +291,8 @@ The recent sensor fetches remain small and cached; they are not a second statist
 
 - **Charging sessions**: `chargingSessions(before:, after:)` take a **DateTime**, not a cursor; page back with `before: <start of the oldest session>`. `cost` is `null` and `stateOfChargeChange` is unreliable (often `null`, sometimes negative) on Italian accounts, and smart sessions are split at the ready-by time.
 
+- **Bills**: `openingBalance`/`closingBalance` on `PeriodBasedDocumentType` can fail with `KT-CT-7899` and null the whole bill, so they are not requested. `account.overdueBalance` fails the same way on Italian accounts, and `billingOptions.nextBillingDate` is null.
+- **Measurements**: `measurements` with `DAY_INTERVAL` returns daily kWh split by band (`metaData.statistics[].label` F1/F2/F3); `HOUR_INTERVAL`, `FIFTEEN_MIN_INTERVAL` and `RAW_INTERVAL` answer `KT-CT-4710` "Unsupported aggregation interval".
 - **Boost end time**: `updateBoostCharge` refuses an `endTime` that is not on :00 or :30, so `round_up_to_half_hour` rounds it up (`octopus_energy_it.py`).
 - **Rate-limited dispatches**: past 5 `flexPlannedDispatches` requests per minute Kraken answers `KT-CT-1199`; the integration caps itself at 4/min and keeps the last plan (see "Polling and API budget").
 
